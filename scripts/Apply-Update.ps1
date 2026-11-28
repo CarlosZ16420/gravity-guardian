@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [int]$WaitPid = 0,
     [string]$PackageZip,
@@ -7,9 +7,110 @@ param(
     [Parameter(Mandatory)][string]$DataDirectory,
     [switch]$RelaunchPanel,
     [switch]$SkipProcessCheck,
-    [switch]$RecoverPortable
+    [switch]$RecoverPortable,
+    [string]$FromVersion = '',
+    [string]$TargetVersion = '',
+    [string]$StatusFile = '',
+    [int]$ProcessWaitSeconds = 8
 )
 $ErrorActionPreference = 'Stop'
+
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    $parent = Split-Path $Path -Parent
+    if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
+}
+
+function ConvertTo-HashtableCompat($InputObject) {
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [Collections.IDictionary]) {
+        $t = @{}
+        foreach ($k in $InputObject.Keys) { $t[$k] = ConvertTo-HashtableCompat $InputObject[$k] }
+        return $t
+    }
+    if ($InputObject -is [PSCustomObject]) {
+        $t = @{}
+        foreach ($p in $InputObject.PSObject.Properties) { $t[$p.Name] = ConvertTo-HashtableCompat $p.Value }
+        return $t
+    }
+    if ($InputObject -is [Collections.IEnumerable] -and $InputObject -isnot [string]) {
+        $list = [Collections.Generic.List[object]]::new()
+        foreach ($el in $InputObject) { $list.Add((ConvertTo-HashtableCompat $el)) }
+        return , $list.ToArray()
+    }
+    return $InputObject
+}
+
+$taskPlugin = [IO.Path]::GetFullPath($PluginDirectory)
+$taskData = [IO.Path]::GetFullPath($DataDirectory)
+$taskUpdatesDir = Join-Path $taskData 'updates'
+New-Item -ItemType Directory -Path $taskUpdatesDir -Force | Out-Null
+$taskErrorLog = Join-Path $taskUpdatesDir 'last-update-error.log'
+$taskUpdateLog = Join-Path $taskUpdatesDir 'last-update.log'
+if (!$StatusFile) { $StatusFile = Join-Path $taskUpdatesDir 'update-status.json' }
+$script:TaskRolledBack = $false
+
+function Write-UpdateLog([string]$Message) {
+    try {
+        $line = '[' + [DateTime]::UtcNow.ToString('O') + '] ' + $Message + [Environment]::NewLine
+        [IO.File]::AppendAllText($taskUpdateLog, $line, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Write-UpdateStatus([string]$State, [int]$StepIndex, [int]$Percent, [string]$Message, [string]$Detail = '') {
+    Write-UpdateLog ("[$State $StepIndex/7 $Percent%] $Message" + $(if ($Detail) { " | $Detail" } else { '' }))
+    if ([string]::IsNullOrWhiteSpace($StatusFile)) { return }
+    try {
+        $doc = @{}
+        if (Test-Path -LiteralPath $StatusFile -PathType Leaf) {
+            try {
+                $existing = ConvertTo-HashtableCompat (Get-Content -Encoding UTF8 -LiteralPath $StatusFile -Raw | ConvertFrom-Json)
+                if ($existing -is [Collections.IDictionary]) { $doc = $existing }
+            } catch {}
+        }
+        $doc['state'] = $State
+        if ($FromVersion) { $doc['fromVersion'] = $FromVersion }
+        elseif (!$doc.ContainsKey('fromVersion')) { $doc['fromVersion'] = '' }
+        if ($TargetVersion) { $doc['targetVersion'] = $TargetVersion }
+        elseif (!$doc.ContainsKey('targetVersion')) { $doc['targetVersion'] = '' }
+        $doc['stepIndex'] = $StepIndex
+        $doc['totalSteps'] = 7
+        $doc['percent'] = $Percent
+        $doc['message'] = $Message
+        $doc['detail'] = $Detail
+        $doc['rolledBack'] = [bool]$script:TaskRolledBack
+        $doc['workerPid'] = [int]$PID
+        $doc['pluginDir'] = $taskPlugin
+        $doc['dataDir'] = $taskData
+        $doc['logPath'] = $taskUpdateLog
+        $doc['acknowledged'] = $false
+        $doc['updatedAt'] = [DateTime]::UtcNow.ToString('O')
+
+        $tmp = $StatusFile + '.tmp'
+        Write-Utf8NoBom $tmp ($doc | ConvertTo-Json -Depth 12)
+        Move-Item -LiteralPath $tmp -Destination $StatusFile -Force
+    } catch {
+        Write-UpdateLog ("Status write error: $($_.Exception.Message)")
+    }
+}
+
+function Move-DirectoryWithRetry([string]$Source, [string]$Destination, [int]$MaxAttempts = 5) {
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        try {
+            Move-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -ge $MaxAttempts) { throw }
+            Start-Sleep -Milliseconds 1000
+        }
+    }
+}
+
+Write-UpdateLog ("Apply-Update started (PID=$PID, WaitPid=$WaitPid, Plugin=$taskPlugin, Data=$taskData)")
+
+try {
 $taskHelpers = Join-Path $PSScriptRoot 'Review-Mode.ps1'
 if (!(Test-Path -LiteralPath $taskHelpers -PathType Leaf)) {
     $taskHelpers = Join-Path $PluginDirectory 'scripts/Review-Mode.ps1'
@@ -33,36 +134,19 @@ if ($taskPortable) {
             Restore-PortableUpdate $taskPortable
             if ($RelaunchPanel) { Start-Process -FilePath (Join-Path $taskPortable.root 'GravityGuardian.exe') -WorkingDirectory $taskPortable.root }
         }
-        else { Update-Portable $taskPortable $PackageZip $ExpectedSha256 $WaitPid -RelaunchPanel:$RelaunchPanel -SkipProcessCheck:$SkipProcessCheck }
+        else {
+            $portableProgress = {
+                param([string]$State, [int]$StepIndex, [int]$Percent, [string]$Message, [string]$Detail)
+                if ($State -eq 'rolling_back') { $script:TaskRolledBack = $true }
+                Write-UpdateStatus $State $StepIndex $Percent $Message $Detail
+            }
+            Update-Portable $taskPortable $PackageZip $ExpectedSha256 $WaitPid -RelaunchPanel:$RelaunchPanel -SkipProcessCheck:$SkipProcessCheck -OnProgress $portableProgress
+        }
     } finally { $taskMaintenanceLock.Dispose() }
     return
 }
 if ($RecoverPortable) { throw 'Portable layout was not found' }
 if (!$PackageZip -or !$ExpectedSha256) { throw 'PackageZip and ExpectedSha256 are required' }
-
-function Write-Utf8NoBom([string]$Path, [string]$Text) {
-    [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
-}
-
-function ConvertTo-HashtableCompat($InputObject) {
-    if ($null -eq $InputObject) { return $null }
-    if ($InputObject -is [Collections.IDictionary]) {
-        $t = @{}
-        foreach ($k in $InputObject.Keys) { $t[$k] = ConvertTo-HashtableCompat $InputObject[$k] }
-        return $t
-    }
-    if ($InputObject -is [PSCustomObject]) {
-        $t = @{}
-        foreach ($p in $InputObject.PSObject.Properties) { $t[$p.Name] = ConvertTo-HashtableCompat $p.Value }
-        return $t
-    }
-    if ($InputObject -is [Collections.IEnumerable] -and $InputObject -isnot [string]) {
-        $list = [Collections.Generic.List[object]]::new()
-        foreach ($el in $InputObject) { $list.Add((ConvertTo-HashtableCompat $el)) }
-        return , $list.ToArray()
-    }
-    return $InputObject
-}
 
 function Get-RelPath([string]$BaseDir, [string]$TargetPath) {
     $prefix = [IO.Path]::GetFullPath($BaseDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
@@ -94,15 +178,11 @@ function Read-GuardianUpdateIdentity([string]$Executable) {
     } finally { $process.Dispose() }
 }
 
-$taskPlugin = [IO.Path]::GetFullPath($PluginDirectory)
-$taskData = [IO.Path]::GetFullPath($DataDirectory)
 $taskZip = [IO.Path]::GetFullPath($PackageZip)
-$taskUpdatesDir = Join-Path $taskData 'updates'
-New-Item -ItemType Directory -Path $taskUpdatesDir -Force | Out-Null
-$taskErrorLog = Join-Path $taskUpdatesDir 'last-update-error.log'
 
 # 1. Wait for caller panel process to exit so executables are unlocked.
 if ($WaitPid -gt 0) {
+    Write-UpdateStatus 'waiting_panel' 1 10 'Waiting for previous panel to exit'
     $taskWaitProc = $null
     try { $taskWaitProc = [Diagnostics.Process]::GetProcessById($WaitPid) } catch [ArgumentException] {}
     if ($taskWaitProc) {
@@ -115,23 +195,35 @@ if ($WaitPid -gt 0) {
 }
 
 # 2. Verify package ZIP exists and matches expected SHA-256.
+Write-UpdateStatus 'verifying' 3 30 'Verifying update package SHA-256'
 if (!(Test-Path -LiteralPath $taskZip -PathType Leaf)) { throw ('Update package not found: ' + $taskZip) }
 $taskActualZipHash = (Get-FileHash -LiteralPath $taskZip -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($taskActualZipHash -ne $ExpectedSha256.Trim().ToLowerInvariant()) {
     throw ('Update package SHA-256 mismatch. Expected ' + $ExpectedSha256 + ', got ' + $taskActualZipHash)
 }
 
-# 3. Never interrupt a running Antigravity session.
+# 3. Never interrupt a running Antigravity session (give lingering Electron sub-processes a short grace window).
 if (!$SkipProcessCheck) {
-    $taskAgProcs = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
-    if ($taskAgProcs.Count -gt 0) {
-        throw 'Antigravity is currently running; update deferred until Antigravity exits.'
+    Write-UpdateStatus 'waiting_antigravity' 2 20 'Waiting for Antigravity to exit'
+    $taskAgDeadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $ProcessWaitSeconds))
+    while ($true) {
+        $taskAgProcs = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+        if ($taskAgProcs.Count -eq 0) { break }
+        if ([DateTime]::UtcNow -ge $taskAgDeadline) {
+            $taskAgPids = ($taskAgProcs | Select-Object -First 6 | ForEach-Object { $_.Id }) -join ', '
+            if ($taskAgProcs.Count -gt 6) { $taskAgPids += ', ...' }
+            throw "Antigravity is currently running ($($taskAgProcs.Count) processes, PID: $taskAgPids); update deferred until Antigravity exits."
+        }
+        Start-Sleep -Milliseconds 500
     }
 }
 
-# 4. Extract ZIP and verify all files against package-manifest.json.
-$taskExtractDir = Join-Path $taskUpdatesDir ('extract-' + [Guid]::NewGuid().ToString('N'))
-$taskStageDir = Join-Path $taskUpdatesDir ('stage-' + [Guid]::NewGuid().ToString('N'))
+# 4. Extract ZIP and verify all files against package-manifest.json (use short temp folder names to avoid MAX_PATH).
+Write-UpdateStatus 'extracting' 4 45 'Extracting and verifying update files'
+$taskExtractId = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$taskStageId = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$taskExtractDir = Join-Path $taskUpdatesDir ('e-' + $taskExtractId)
+$taskStageDir = Join-Path $taskUpdatesDir ('s-' + $taskStageId)
 New-Item -ItemType Directory -Path $taskExtractDir -Force | Out-Null
 
 try {
@@ -142,6 +234,7 @@ try {
     if (!$taskManifestItem) { throw 'package-manifest.json missing in update archive' }
     $taskReleaseRoot = $taskManifestItem.Directory.FullName
     $taskManifest = Get-Content -Encoding UTF8 -LiteralPath $taskManifestItem.FullName -Raw | ConvertFrom-Json
+    if (!$TargetVersion -and $taskManifest.version) { $TargetVersion = [string]$taskManifest.version }
     foreach ($entry in $taskManifest.files) {
         $entryFull = [IO.Path]::GetFullPath((Join-Path $taskReleaseRoot $entry.path))
         $null = Get-RelPath $taskReleaseRoot $entryFull
@@ -250,6 +343,7 @@ try {
     if ($taskInst) { Copy-Item -LiteralPath $taskInstPath -Destination $taskBackupInst }
 
     # Stop old host & sidecar cleanly.
+    Write-UpdateStatus 'stopping_service' 5 65 'Stopping previous approval service and backing up'
     $taskOldAssembly = Join-Path $taskPlugin 'scripts/gravity-guardian.dll'
     $taskStopMarker = Join-Path $taskData 'uninstalled'
     $taskOldMoved = $false
@@ -290,7 +384,8 @@ try {
             try { $_.Kill(); $_.WaitForExit(5000) } catch {}
         }
 
-        Move-Item -LiteralPath $taskPlugin -Destination $taskBackupPlugin
+        Write-UpdateStatus 'replacing' 6 80 'Installing updated files and verifying'
+        Move-DirectoryWithRetry $taskPlugin $taskBackupPlugin
         $taskOldMoved = $true
 
         Copy-Item -LiteralPath $taskStageDir -Destination $taskPlugin -Recurse
@@ -310,6 +405,7 @@ try {
         if (Test-Path -LiteralPath $taskStopMarker) { Remove-Item -LiteralPath $taskStopMarker -Force }
 
         # Start new host and verify status.
+        Write-UpdateStatus 'starting_service' 7 92 'Starting updated approval service and checking health'
         $taskNewAssembly = Join-Path $taskPlugin 'scripts/gravity-guardian.dll'
         $taskNewConfig = Join-Path $taskPlugin 'approval.json'
         $taskServiceLogs = Join-Path $taskData 'service'
@@ -354,6 +450,7 @@ try {
         }
     } catch {
         $errMsg = $_.Exception.Message
+        Write-UpdateStatus 'rolling_back' 6 85 'Update failed validation; rolling back to previous version' $errMsg
         Write-Utf8NoBom $taskErrorLog ("[" + [DateTime]::UtcNow.ToString('O') + "] Update failed, rolling back: " + $errMsg + [Environment]::NewLine)
         try {
             if ($taskNewStartAttempted) {
@@ -371,10 +468,10 @@ try {
             }
             if ($taskOldMoved -and (Test-Path -LiteralPath $taskPlugin)) {
                 $failedDir = Join-Path $taskBackupRoot 'failed-new-plugin'
-                Move-Item -LiteralPath $taskPlugin -Destination $failedDir -Force
+                Move-DirectoryWithRetry $taskPlugin $failedDir
             }
             if (Test-Path -LiteralPath $taskBackupPlugin) {
-                Move-Item -LiteralPath $taskBackupPlugin -Destination $taskPlugin -Force
+                Move-DirectoryWithRetry $taskBackupPlugin $taskPlugin
             }
             if (Test-Path -LiteralPath $taskBackupInst -PathType Leaf) { Copy-Item -LiteralPath $taskBackupInst -Destination $taskInstPath -Force }
             if (Test-Path -LiteralPath $taskStopMarker) { Remove-Item -LiteralPath $taskStopMarker -Force }
@@ -391,6 +488,7 @@ try {
             } finally { $rbProc.Dispose() }
             $rollbackHealth = & $taskOldRuntime $taskOldAssembly status --config $taskOldApprovalPath | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0 -or $rollbackHealth.status -ne 'running') { throw 'Previous approval service failed its rollback health check' }
+            $script:TaskRolledBack = $true
         } catch {
             Add-Content -LiteralPath $taskErrorLog -Value $_.Exception.Message
             throw "Update failed: $errMsg. Automatic rollback failed: $($_.Exception.Message). Backup: $taskBackupRoot"
@@ -399,6 +497,7 @@ try {
     }
 
     if (Test-Path -LiteralPath $taskErrorLog) { Remove-Item -LiteralPath $taskErrorLog -Force -ErrorAction SilentlyContinue }
+    Write-UpdateStatus 'succeeded' 7 100 ("Updated successfully to v$($taskManifest.version)")
 
     if ($RelaunchPanel) {
         $panelExe = Join-Path $taskPlugin 'app/GravityGuardian.exe'
@@ -415,4 +514,24 @@ try {
 } finally {
     Remove-Item -LiteralPath $taskExtractDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $taskStageDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+} catch {
+    $outerErr = $_.Exception.Message
+    Write-UpdateLog ("FATAL: $outerErr")
+    try {
+        Write-Utf8NoBom $taskErrorLog ("[" + [DateTime]::UtcNow.ToString('O') + "] " + $outerErr + [Environment]::NewLine)
+    } catch {}
+    Write-UpdateStatus 'failed' 0 0 'Update did not complete' $outerErr
+    if ($RelaunchPanel -and [string]::IsNullOrWhiteSpace($PSBoundParameters['StatusFile'])) {
+        try {
+            $fallbackPanel = Join-Path $taskPlugin 'app/GravityGuardian.exe'
+            $portablePanel = Join-Path (Split-Path $taskPlugin -Parent) 'GravityGuardian.exe'
+            if (Test-Path -LiteralPath $portablePanel -PathType Leaf) {
+                Start-Process -FilePath $portablePanel -WorkingDirectory (Split-Path $portablePanel -Parent) | Out-Null
+            } elseif (Test-Path -LiteralPath $fallbackPanel -PathType Leaf) {
+                Start-Process -FilePath $fallbackPanel -WorkingDirectory (Split-Path $fallbackPanel -Parent) -ArgumentList @('--plugin-dir', ('"' + $taskPlugin + '"'), '--data-dir', ('"' + $taskData + '"')) | Out-Null
+            }
+        } catch {}
+    }
+    throw
 }

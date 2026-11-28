@@ -137,7 +137,7 @@ enum class WorkKind {
 };
 
 enum class UpdatePhase { Idle, Checking, Current, Available, CheckFailed, Downloading, Ready, Waiting, DownloadFailed };
-enum class UpdateAction { Close, Check, Download, OpenDownloads };
+enum class UpdateAction { Close, Check, Download, OpenDownloads, ForceCloseAndUpdate };
 
 struct UpdateNotice {
     std::wstring title;
@@ -162,6 +162,7 @@ struct WorkResult {
     bool requestExit = false;
     bool targetDetailedLogs = false;
     bool targetProtectedDelegation = true;
+    std::vector<DWORD> runningAntigravityPids;
 };
 
 struct App {
@@ -214,6 +215,12 @@ struct App {
     UpdatePhase updatePhase = UpdatePhase::Idle;
     std::wstring updateError;
     std::wstring updateCurrentVersion = PANEL_VERSION_WIDE;
+    std::atomic<uint64_t> downloadBytesDone{0};
+    std::atomic<uint64_t> downloadBytesTotal{0};
+    std::atomic<bool> downloadVerifying{false};
+    std::vector<DWORD> runningAntigravityPids;
+    std::optional<UpdateStatusInfo> postUpdateNotice;
+    std::wstring postUpdateStatusPath;
     HWND updatePopup = nullptr;
     HWND lblUpdatePopupTitle = nullptr;
     HWND lblUpdatePopupBody = nullptr;
@@ -286,6 +293,63 @@ void UpdateTrayAppearance();
 void SyncUpdatePopup();
 void ShowUpdatePopup(bool show = true);
 void PositionUpdatePopup();
+void SyncControlsToUi();
+
+bool HasUpdateBanner() {
+    return g_app.state.updateAvailable || g_app.postUpdateNotice.has_value();
+}
+
+std::wstring FormatRunningPidsDetail(const std::vector<DWORD>& pids) {
+    if (pids.empty()) return {};
+    std::wstring out = L"仍检测到 " + std::to_wstring(pids.size()) + L" 个 Antigravity 进程运行中 (PID: ";
+    const size_t limit = std::min<size_t>(pids.size(), 6);
+    for (size_t i = 0; i < limit; ++i) {
+        if (i > 0) out += L", ";
+        out += std::to_wstring(pids[i]);
+    }
+    if (pids.size() > limit) out += L", ...";
+    out += L")";
+    return out;
+}
+
+void RefreshPostUpdateNotice() {
+    std::wstring dataDir;
+    {
+        std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+        dataDir = g_app.cfg.dataDirectory;
+    }
+    if (dataDir.empty()) return;
+    const std::wstring updatesDir = JoinPath(dataDir, L"updates");
+    DeleteFileW(JoinPath(updatesDir, L"updater-ui.exe").c_str());
+
+    const std::wstring statusPath = JoinPath(updatesDir, L"update-status.json");
+    UpdateStatusInfo status;
+    if (!ReadUpdateStatus(statusPath, status) || status.acknowledged) return;
+
+    if (status.state == L"succeeded" && !status.targetVersion.empty() &&
+        CompareSemVer(PANEL_VERSION_WIDE, status.targetVersion) >= 0) {
+        g_app.postUpdateNotice = status;
+        g_app.postUpdateStatusPath = statusPath;
+        if (!status.zipPath.empty() && FileExists(status.zipPath)) {
+            DeleteFileW(status.zipPath.c_str());
+        }
+        DeleteFileW(JoinPath(updatesDir, L"pending-update.json").c_str());
+    } else if (status.state == L"failed") {
+        g_app.postUpdateNotice = status;
+        g_app.postUpdateStatusPath = statusPath;
+    }
+}
+
+void AcknowledgePostUpdateNotice() {
+    if (!g_app.postUpdateNotice) return;
+    if (!g_app.postUpdateStatusPath.empty()) {
+        UpdateStatusInfo updated = *g_app.postUpdateNotice;
+        updated.acknowledged = true;
+        WriteUpdateStatus(g_app.postUpdateStatusPath, updated);
+    }
+    g_app.postUpdateNotice.reset();
+    SyncControlsToUi();
+}
 
 void ConfigureFramelessWindow(HWND hwnd) {
     const DWORD round = kDwmRound;
@@ -340,12 +404,26 @@ UpdateNotice GetUpdateNotice() {
         notice.icon = ID_ICON_UPDATE_ERROR;
         notice.accent = kRed;
         break;
-    case UpdatePhase::Downloading:
+    case UpdatePhase::Downloading: {
         notice.title = L"正在准备更新";
-        notice.body = L"正在下载并校验更新包。\n完成后会自动继续安装。";
+        const uint64_t done = g_app.downloadBytesDone.load();
+        const uint64_t total = g_app.downloadBytesTotal.load();
+        const bool verifying = g_app.downloadVerifying.load();
+        if (verifying) {
+            notice.body = L"更新包下载完成，正在校验 SHA-256…\n校验通过后将自动继续安装。";
+        } else if (total > 0) {
+            const int pct = static_cast<int>(std::min<uint64_t>(100, (done * 100ULL) / total));
+            notice.body = L"正在下载更新包… " + FormatBytes(done) + L" / " + FormatBytes(total) +
+                          L" (" + std::to_wstring(pct) + L"%)\n完成后将自动校验并继续安装。";
+        } else if (done > 0) {
+            notice.body = L"正在下载更新包… 已下载 " + FormatBytes(done) + L"\n完成后将自动校验并继续安装。";
+        } else {
+            notice.body = L"正在下载并校验更新包。\n完成后会自动继续安装。";
+        }
         notice.primaryLabel = L"正在准备…";
         notice.busy = notice.showSecondary = true;
         break;
+    }
     case UpdatePhase::Ready:
         notice.title = L"更新已准备就绪";
         notice.body = L"更新包已下载并通过校验。\n现在可以安装新版本。";
@@ -355,7 +433,11 @@ UpdateNotice GetUpdateNotice() {
         break;
     case UpdatePhase::Waiting:
         notice.title = L"等待应用关闭后更新";
-        notice.body = L"更新包已就绪。关闭 Antigravity 后，\n将自动安装并重新打开面板。";
+        notice.body = L"更新包已就绪。关闭 Antigravity 后，\n将自动打开进度窗完成安装。";
+        notice.detail = FormatRunningPidsDetail(g_app.runningAntigravityPids);
+        notice.primaryLabel = L"立即重试";
+        notice.action = UpdateAction::Download;
+        notice.showSecondary = !g_app.runningAntigravityPids.empty();
         notice.icon = ID_ICON_UPDATE_SUCCESS;
         notice.accent = kGreen;
         break;
@@ -1098,7 +1180,8 @@ void SyncControlsToUi() {
     InvalidateRect(g_app.btnApprovalTakeover, nullptr, FALSE);
     SetControlTooltip(g_app.lblStatus, s.serviceDetail.c_str());
     const auto updateNotice = GetUpdateNotice();
-    SetControlTooltip(g_app.btnHeaderUpdate, updateNotice.title.c_str());
+    const std::wstring headerUpdateTip = L"当前 v" PANEL_VERSION_WIDE L" · " + updateNotice.title;
+    SetControlTooltip(g_app.btnHeaderUpdate, headerUpdateTip.c_str());
     SetControlTooltip(g_app.btnCheckUpdate, updateNotice.title.c_str());
     SetControlTooltip(g_app.btnRefresh, g_app.busyRefresh ? L"正在刷新…" : L"刷新状态与统计");
     EnableWindow(g_app.btnHeaderUpdate, !g_app.busyUpdate);
@@ -1122,6 +1205,19 @@ void SyncControlsToUi() {
             std::wstring txt = L"发现新版本 v" + s.availableUpdate.version;
             SetWindowTextW(g_app.lblUpdateBanner, txt.c_str());
             SetWindowTextW(g_app.btnUpdateNow, L"下载并更新");
+        }
+    } else if (g_app.postUpdateNotice) {
+        const auto& notice = *g_app.postUpdateNotice;
+        if (notice.state == L"succeeded") {
+            std::wstring txt = L"已成功升级至 v" + notice.targetVersion;
+            if (!notice.fromVersion.empty()) txt += L"（原 v" + notice.fromVersion + L"）";
+            SetWindowTextW(g_app.lblUpdateBanner, txt.c_str());
+            SetWindowTextW(g_app.btnUpdateNow, L"知道了");
+        } else {
+            std::wstring txt = notice.targetVersion.empty() ? L"升级未完成" : (L"v" + notice.targetVersion + L" 升级未完成");
+            if (!notice.fromVersion.empty()) txt += L"，已保持 v" + notice.fromVersion;
+            SetWindowTextW(g_app.lblUpdateBanner, txt.c_str());
+            SetWindowTextW(g_app.btnUpdateNow, L"查看原因");
         }
     }
 
@@ -1156,7 +1252,7 @@ void SyncControlsToUi() {
     UpdateTrayAppearance();
     ResizePanelToContent();
     SyncUpdatePopup();
-    InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    RedrawWindow(g_app.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 void PostWorkResult(std::unique_ptr<WorkResult> res) {
@@ -1224,6 +1320,9 @@ void StartCheckUpdateWorker(bool allowAutoApply) {
     g_app.updateCurrentVersion = currentVer;
     g_app.updatePhase = UpdatePhase::Checking;
     g_app.updateError.clear();
+    g_app.downloadBytesDone = 0;
+    g_app.downloadBytesTotal = 0;
+    g_app.downloadVerifying = false;
     SyncUpdatePopup();
     if (!allowAutoApply) ShowUpdatePopup();
     bool installed = baseSnap.pluginInstalled;
@@ -1257,14 +1356,36 @@ void StartCheckUpdateWorker(bool allowAutoApply) {
         }
 
         if (allowAutoApply && cfgCopy.autoUpdate && installed) {
+            g_app.downloadBytesDone = 0;
+            g_app.downloadBytesTotal = check.manifest.sizeBytes;
+            g_app.downloadVerifying = false;
             PostMessageW(g_app.hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
             std::wstring zipPath;
             std::wstring dlErr;
             std::wstring stagingDir = JoinPath(cfgCopy.dataDirectory, L"updates");
-            if (DownloadAndVerifyUpdate(updCopy, check.manifest, stagingDir, zipPath, dlErr)) {
+            bool ready = LoadVerifiedPendingUpdate(stagingDir, check.manifest.version, check.manifest.sha256, zipPath);
+            if (!ready) {
+                ready = DownloadAndVerifyUpdate(
+                    updCopy,
+                    check.manifest,
+                    stagingDir,
+                    zipPath,
+                    dlErr,
+                    [](uint64_t done, uint64_t total) {
+                        g_app.downloadBytesDone = done;
+                        g_app.downloadBytesTotal = total;
+                        g_app.downloadVerifying = (total > 0 && done >= total);
+                        if (g_app.hwnd) PostMessageW(g_app.hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
+                    });
+                if (ready) SavePendingUpdate(stagingDir, check.manifest, zipPath);
+            }
+            if (ready) {
                 res->snapshot.updateDownloaded = true;
                 res->snapshot.downloadedZipPath = zipPath;
-                if (!cfgCopy.antigravityPath.empty() && IsProcessRunningByPath(cfgCopy.antigravityPath)) {
+                if (!cfgCopy.antigravityPath.empty()) {
+                    res->runningAntigravityPids = FindProcessesByPath(cfgCopy.antigravityPath);
+                }
+                if (!res->runningAntigravityPids.empty()) {
                     res->snapshot.waitingAntigravityExit = true;
                     res->message = L"新版本已下载，等待 Antigravity 关闭后自动更新。";
                 } else {
@@ -1283,6 +1404,9 @@ void StartDownloadAndApplyWorker() {
     if (g_app.busyUpdate.exchange(true)) return;
     g_app.updatePhase = UpdatePhase::Downloading;
     g_app.updateError.clear();
+    g_app.downloadBytesDone = 0;
+    g_app.downloadBytesTotal = g_app.state.availableUpdate.sizeBytes;
+    g_app.downloadVerifying = false;
     SyncControlsToUi();
     ShowUpdatePopup();
     PanelConfig cfgCopy;
@@ -1305,21 +1429,40 @@ void StartDownloadAndApplyWorker() {
             return;
         }
 
+        std::wstring stagingDir = JoinPath(cfgCopy.dataDirectory, L"updates");
         std::wstring zipPath = snapCopy.downloadedZipPath;
         if (zipPath.empty() || !FileExists(zipPath)) {
+            LoadVerifiedPendingUpdate(stagingDir, snapCopy.availableUpdate.version, snapCopy.availableUpdate.sha256, zipPath);
+        }
+        if (zipPath.empty() || !FileExists(zipPath)) {
             std::wstring dlErr;
-            if (!DownloadAndVerifyUpdate(updCopy, snapCopy.availableUpdate, JoinPath(cfgCopy.dataDirectory, L"updates"), zipPath, dlErr)) {
+            if (!DownloadAndVerifyUpdate(
+                    updCopy,
+                    snapCopy.availableUpdate,
+                    stagingDir,
+                    zipPath,
+                    dlErr,
+                    [](uint64_t done, uint64_t total) {
+                        g_app.downloadBytesDone = done;
+                        g_app.downloadBytesTotal = total;
+                        g_app.downloadVerifying = (total > 0 && done >= total);
+                        if (g_app.hwnd) PostMessageW(g_app.hwnd, WM_APP_UPDATE_PROGRESS, 0, 0);
+                    })) {
                 res->ok = false;
                 res->message = dlErr;
                 PostWorkResult(std::move(res));
                 return;
             }
+            SavePendingUpdate(stagingDir, snapCopy.availableUpdate, zipPath);
         }
 
         res->ok = true;
         res->snapshot.updateDownloaded = true;
         res->snapshot.downloadedZipPath = zipPath;
-        if (!cfgCopy.antigravityPath.empty() && IsProcessRunningByPath(cfgCopy.antigravityPath)) {
+        if (!cfgCopy.antigravityPath.empty()) {
+            res->runningAntigravityPids = FindProcessesByPath(cfgCopy.antigravityPath);
+        }
+        if (!res->runningAntigravityPids.empty()) {
             res->snapshot.waitingAntigravityExit = true;
             res->message = L"Antigravity 正在运行，更新包已下载完成；关闭 Antigravity 后将自动安装。";
         } else {
@@ -1344,7 +1487,11 @@ void ExecutePendingUpdateAndExit() {
             cfgCopy.pluginDirectory,
             cfgCopy.dataDirectory,
             true,
-            err)) {
+            err,
+            PANEL_VERSION_WIDE,
+            g_app.state.availableUpdate.version,
+            cfgCopy.geminiRoot,
+            true)) {
         if (g_app.trayAdded) {
             Shell_NotifyIconW(NIM_DELETE, &g_app.nid);
             g_app.trayAdded = false;
@@ -1878,7 +2025,7 @@ void CreateChildControls(HWND hwnd) {
 }
 
 struct PanelLayout {
-    int stats = 116 + (g_app.state.updateAvailable ? kBannerSpace : 0);
+    int stats = 116 + (HasUpdateBanner() ? kBannerSpace : 0);
     int pricing = stats + 172;
     int apps = pricing + 64;
     int prefs = apps + 212;
@@ -1888,15 +2035,30 @@ struct PanelLayout {
 void PositionControls(const PanelLayout& layout) {
     auto& a = g_app;
     auto S = [&](int dip) { return Scale(a.hwnd, dip); };
+    const bool showBanner = HasUpdateBanner();
+    HDWP hdwp = BeginDeferWindowPos(54);
     auto place = [&](HWND control, HFONT font, int x, int y, int w, int h, bool show = true, bool header = false) {
         if (reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) != font)
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         const int top = S(y) - (header ? 0 : a.scrollY);
-        SetWindowPos(control, nullptr, S(x), top, S(w), S(h),
-                     SWP_NOZORDER | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        if (hdwp) {
+            HDWP next = DeferWindowPos(hdwp, control, nullptr, S(x), top, S(w), S(h), flags);
+            if (next) hdwp = next;
+            else SetWindowPos(control, nullptr, S(x), top, S(w), S(h), flags);
+        } else {
+            SetWindowPos(control, nullptr, S(x), top, S(w), S(h), flags);
+        }
         // The custom title bar stays fixed when a short display needs scrolling.
         const int clipped = header ? 0 : std::clamp(S(kHeaderHeight) - top, 0, S(h));
-        SetWindowRgn(control, clipped ? CreateRectRgn(0, clipped, S(w), S(h)) : nullptr, TRUE);
+        if (clipped > 0) {
+            SetWindowRgn(control, CreateRectRgn(0, clipped, S(w), S(h)), FALSE);
+        } else {
+            HRGN probe = CreateRectRgn(0, 0, 0, 0);
+            const bool hadRgn = probe && (GetWindowRgn(control, probe) != ERROR);
+            if (probe) DeleteObject(probe);
+            if (hadRgn) SetWindowRgn(control, nullptr, FALSE);
+        }
     };
     place(a.lblTitle, a.fontTitle, 30, 11, 138, 16, true, true);
     place(a.btnHeaderUpdate, a.fontRegular, 174, 7, 22, 22, true, true);
@@ -1907,8 +2069,8 @@ void PositionControls(const PanelLayout& layout) {
     place(a.btnApprovalTakeover, a.fontSmall, 232, 50, 30, 20, a.state.pluginInstalled);
     place(a.btnServiceAction, a.fontSmall, 10, 80, 74, 25);
     place(a.btnLaunchAg, a.fontRegular, 90, 80, 172, 25);
-    place(a.lblUpdateBanner, a.fontSmall, 10, 123, 176, 30, a.state.updateAvailable);
-    place(a.btnUpdateNow, a.fontSmall, 190, 126, 72, 24, a.state.updateAvailable);
+    place(a.lblUpdateBanner, a.fontSmall, 10, 123, 176, 30, showBanner);
+    place(a.btnUpdateNow, a.fontSmall, 190, 126, 72, 24, showBanner);
 
     const int stats = layout.stats;
     place(a.lblStatsTitle, a.fontHeading, 10, stats + 15, 222, 17);
@@ -1957,11 +2119,21 @@ void PositionControls(const PanelLayout& layout) {
     RECT client{};
     GetClientRect(a.hwnd, &client);
     const int scrollWidth = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(a.hwnd));
-    SetWindowPos(a.scrollbar, nullptr, client.right - scrollWidth, S(kHeaderHeight), scrollWidth,
-                 std::max(0L, client.bottom - S(kHeaderHeight)), SWP_NOZORDER | SWP_NOACTIVATE |
-                 (a.needsScroll ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    const UINT scrollFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS |
+                             (a.needsScroll ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+    if (hdwp) {
+        HDWP next = DeferWindowPos(hdwp, a.scrollbar, nullptr, client.right - scrollWidth, S(kHeaderHeight), scrollWidth,
+                                   std::max(0L, client.bottom - S(kHeaderHeight)), scrollFlags);
+        if (next) hdwp = next;
+        else SetWindowPos(a.scrollbar, nullptr, client.right - scrollWidth, S(kHeaderHeight), scrollWidth,
+                          std::max(0L, client.bottom - S(kHeaderHeight)), scrollFlags);
+        EndDeferWindowPos(hdwp);
+    } else {
+        SetWindowPos(a.scrollbar, nullptr, client.right - scrollWidth, S(kHeaderHeight), scrollWidth,
+                     std::max(0L, client.bottom - S(kHeaderHeight)), scrollFlags);
+    }
 
-    InvalidateRect(a.hwnd, nullptr, FALSE);
+    RedrawWindow(a.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 void SetPanelScroll(int proposed) {
@@ -2050,7 +2222,7 @@ void DrawLineIcon(HDC hdc, RECT bounds, int id, COLORREF ink) {
     pen.SetEndCap(Gdiplus::LineCapRound);
     pen.SetLineJoin(Gdiplus::LineJoinRound);
     auto line = [&](float x1, float y1, float x2, float y2) { graphics.DrawLine(&pen, x1, y1, x2, y2); };
-    if (id == ID_BTN_HIDE || id == ID_UPDATE_CLOSE) {
+    if (id == ID_BTN_HIDE || id == ID_UPDATE_CLOSE || id == ID_PROGRESS_CLOSE) {
         line(6, 6, 18, 18);
         line(18, 6, 6, 18);
     } else if (id == ID_BTN_CHECK_UPDATE) {
@@ -2119,12 +2291,12 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
     const bool hovered = !disabled && g_app.hoveredControl == item.hwndItem;
     const bool takeover = item.CtlID == ID_BTN_APPROVAL_TAKEOVER;
     const bool checkbox = item.CtlID == ID_CHK_DETAILED_LOGS || item.CtlID == ID_CHK_PROTECTED_DELEGATION || item.CtlID == ID_CHK_AUTOSTART || item.CtlID == ID_CHK_AUTO_UPDATE;
-    const bool primary = item.CtlID == ID_BTN_LAUNCH_AG || item.CtlID == ID_UPDATE_PRIMARY;
+    const bool primary = item.CtlID == ID_BTN_LAUNCH_AG || item.CtlID == ID_UPDATE_PRIMARY || item.CtlID == ID_PROGRESS_RETRY;
     const bool disclosure = item.CtlID == ID_BTN_PREFERENCES;
     const bool danger = item.CtlID == ID_BTN_UNINSTALL;
     const bool header = item.hwndItem == g_app.btnHeaderUpdate || item.hwndItem == g_app.btnGitHub ||
                         item.hwndItem == g_app.btnRefresh || item.hwndItem == g_app.btnHide;
-    const bool iconOnly = header || item.CtlID == ID_BTN_STATS_DATE || item.CtlID == ID_UPDATE_CLOSE;
+    const bool iconOnly = header || item.CtlID == ID_BTN_STATS_DATE || item.CtlID == ID_UPDATE_CLOSE || item.CtlID == ID_PROGRESS_CLOSE;
     const bool focus = (item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT);
     FillRect(hdc, &rc, g_app.brushCard);
     COLORREF fill = pressed ? RGB(234, 236, 241) : hovered ? RGB(244, 245, 248) : RGB(255, 255, 255);
@@ -2271,7 +2443,7 @@ void PaintPanelSurface(HWND hwnd, HDC hdc) {
         LineTo(hdc, S(kPanelWidth - kContentInset), Y(y));
     };
     for (int y : {layout.stats, layout.pricing, layout.apps, layout.prefs}) separate(y);
-    if (g_app.state.updateAvailable) separate(116);
+    if (HasUpdateBanner()) separate(116);
     separate(layout.apps + 96, 32);
     // Keep numeric columns readable without surrounding them with another box.
     for (int x : {110, 188}) {
@@ -2335,8 +2507,9 @@ void SyncUpdatePopup() {
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
         SetWindowPos(control, nullptr, Scale(g_app.updatePopup, x), Scale(g_app.updatePopup, y),
                      Scale(g_app.updatePopup, w), Scale(g_app.updatePopup, h),
-                     SWP_NOZORDER | SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     };
+    const bool waitingForceClose = g_app.updatePhase == UpdatePhase::Waiting && notice.showSecondary;
     SetWindowTextW(g_app.updatePopup, notice.title.c_str());
     SetWindowTextW(g_app.lblUpdatePopupTitle, notice.title.c_str());
     SetWindowTextW(g_app.lblUpdatePopupBody, notice.body.c_str());
@@ -2344,8 +2517,9 @@ void SyncUpdatePopup() {
     SetWindowTextW(g_app.lblUpdatePopupCurrent, notice.currentVersion.c_str());
     SetWindowTextW(g_app.lblUpdatePopupLatest, notice.latestVersion.c_str());
     SetWindowTextW(g_app.btnUpdatePopupPrimary, notice.primaryLabel.c_str());
-    SetWindowTextW(g_app.btnUpdatePopupSecondary, g_app.updatePhase == UpdatePhase::Available ||
-        g_app.updatePhase == UpdatePhase::Ready ? L"稍后" : L"关闭");
+    SetWindowTextW(g_app.btnUpdatePopupSecondary,
+        waitingForceClose ? L"结束进程并升级" :
+        (g_app.updatePhase == UpdatePhase::Available || g_app.updatePhase == UpdatePhase::Ready ? L"稍后" : L"关闭"));
     EnableWindow(g_app.btnUpdatePopupPrimary, !notice.busy);
     place(g_app.btnUpdatePopupClose, g_app.fontRegular, 276, 12, 26, 26);
     place(g_app.lblUpdatePopupTitle, g_app.fontDialogTitle, 68, 20, 200, 22);
@@ -2353,16 +2527,17 @@ void SyncUpdatePopup() {
     place(g_app.lblUpdatePopupDetail, g_app.fontSmall, 20, 114, 276, 16, !notice.detail.empty());
     place(g_app.lblUpdatePopupCurrent, g_app.fontSmallLatin, 130, 146, 154, 16);
     place(g_app.lblUpdatePopupLatest, g_app.fontSmallLatin, 130, 174, 154, 16);
-    place(g_app.btnUpdatePopupSecondary, g_app.fontSmall, 20, 218, 86, 28, notice.showSecondary);
-    place(g_app.btnUpdatePopupPrimary, g_app.fontBold, notice.showSecondary ? 114 : 20, 218,
-          notice.showSecondary ? 182 : 276, 28);
+    const int secondaryWidth = waitingForceClose ? 128 : 86;
+    place(g_app.btnUpdatePopupSecondary, g_app.fontSmall, 20, 218, secondaryWidth, 28, notice.showSecondary);
+    place(g_app.btnUpdatePopupPrimary, g_app.fontBold, notice.showSecondary ? (20 + secondaryWidth + 8) : 20, 218,
+          notice.showSecondary ? (276 - secondaryWidth - 8) : 276, 28);
     TOOLINFOW tool{sizeof(tool)};
     tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
     tool.hwnd = g_app.updatePopup;
     tool.uId = reinterpret_cast<UINT_PTR>(g_app.lblUpdatePopupDetail);
     tool.lpszText = const_cast<wchar_t*>(notice.detail.c_str());
     SendMessageW(g_app.updatePopupTooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
-    InvalidateRect(g_app.updatePopup, nullptr, TRUE);
+    RedrawWindow(g_app.updatePopup, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 void PaintUpdatePopup(HWND hwnd, HDC hdc) {
@@ -2473,8 +2648,31 @@ LRESULT CALLBACK UpdatePopupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
-        case ID_UPDATE_CLOSE:
         case ID_UPDATE_SECONDARY:
+            if (g_app.updatePhase == UpdatePhase::Waiting && !g_app.runningAntigravityPids.empty()) {
+                std::wstring agPath;
+                {
+                    std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+                    agPath = g_app.cfg.antigravityPath;
+                }
+                const std::wstring prompt = FormatRunningPidsDetail(g_app.runningAntigravityPids) +
+                    L"\n\n强制结束这些进程可能导致 Antigravity 中未保存的会话或编辑中断。\n确定要结束残留进程并立即升级吗？";
+                if (MessageBoxW(hwnd, prompt.c_str(), L"确认结束残留进程", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+                    if (!agPath.empty() && !TerminateProcessesByPath(agPath, 6000)) {
+                        g_app.runningAntigravityPids = FindProcessesByPath(agPath);
+                        SyncUpdatePopup();
+                        MessageBoxW(hwnd, L"部分 Antigravity 进程未能立即结束，请手动关闭后重试。", L"无法结束进程", MB_OK | MB_ICONWARNING);
+                    } else {
+                        KillTimer(g_app.hwnd, ID_TIMER_DEFERRED_UPDATE);
+                        g_app.runningAntigravityPids.clear();
+                        ExecutePendingUpdateAndExit();
+                    }
+                }
+                return 0;
+            }
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        case ID_UPDATE_CLOSE:
         case IDCANCEL:
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
@@ -2484,10 +2682,14 @@ LRESULT CALLBACK UpdatePopupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (notice.busy) return 0;
             switch (notice.action) {
             case UpdateAction::Check: StartCheckUpdateWorker(false); break;
-            case UpdateAction::Download: StartDownloadAndApplyWorker(); break;
+            case UpdateAction::Download:
+                if (g_app.state.availableUpdate.assetName.empty()) StartCheckUpdateWorker(false);
+                else StartDownloadAndApplyWorker();
+                break;
             case UpdateAction::OpenDownloads:
                 OpenPathWithShell(L"https://github.com/CarlosZ16420/gravity-guardian/releases/latest");
                 break;
+            case UpdateAction::ForceCloseAndUpdate:
             case UpdateAction::Close: SendMessageW(hwnd, WM_CLOSE, 0, 0); break;
             }
             return 0;
@@ -2650,6 +2852,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!LoadPanelIcons(hwnd)) return -1;
 
         CreateChildControls(hwnd);
+        RefreshPostUpdateNotice();
 
         g_app.nid.hIcon = g_app.iconGray;
         wcsncpy_s(g_app.nid.szTip, L"Gravity Guardian", _TRUNCATE);
@@ -2741,7 +2944,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
-        PaintPanelSurface(hwnd, hdc);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        if (client.right > 0 && client.bottom > 0) {
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, client.right, client.bottom) : nullptr;
+            if (mem && bmp) {
+                HGDIOBJ old = SelectObject(mem, bmp);
+                PaintPanelSurface(hwnd, mem);
+                BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+            } else {
+                if (mem) DeleteDC(mem);
+                PaintPanelSurface(hwnd, hdc);
+            }
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -2756,7 +2975,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HWND ctrl = reinterpret_cast<HWND>(lParam);
         SetBkMode(hdc, TRANSPARENT);
         if (ctrl == g_app.lblUpdateBanner) {
-            SetTextColor(hdc, kBlue);
+            COLORREF bannerColor = kBlue;
+            if (!g_app.state.updateAvailable && g_app.postUpdateNotice) {
+                bannerColor = g_app.postUpdateNotice->state == L"succeeded" ? kGreen : kRed;
+            }
+            SetTextColor(hdc, bannerColor);
             return reinterpret_cast<LRESULT>(g_app.brushCard);
         }
         if (ctrl == g_app.lblLogBadge) {
@@ -2804,8 +3027,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_APP_UPDATE_PROGRESS:
         if (g_app.busyUpdate) {
-            g_app.updatePhase = UpdatePhase::Downloading;
-            SyncUpdatePopup();
+            if (g_app.updatePhase != UpdatePhase::Downloading) {
+                g_app.updatePhase = UpdatePhase::Downloading;
+                SyncUpdatePopup();
+            } else if (g_app.updatePopup && g_app.lblUpdatePopupBody) {
+                const auto notice = GetUpdateNotice();
+                SetWindowTextW(g_app.lblUpdatePopupBody, notice.body.c_str());
+            }
         }
         return 0;
     case WM_APP_WORK_DONE: {
@@ -2847,6 +3075,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_app.state.waitingAntigravityExit = res->snapshot.waitingAntigravityExit;
             g_app.state.availableUpdate = res->snapshot.availableUpdate;
             g_app.state.downloadedZipPath = res->snapshot.downloadedZipPath;
+            g_app.runningAntigravityPids = std::move(res->runningAntigravityPids);
             g_app.updateError = res->ok ? L"" : res->message;
             if (!res->ok) {
                 g_app.updatePhase = res->kind == WorkKind::DownloadUpdate || downloading ?
@@ -2864,14 +3093,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_app.state.waitingAntigravityExit = true;
                     g_app.updatePhase = UpdatePhase::Waiting;
                     SyncUpdatePopup();
-                    SetTimer(hwnd, ID_TIMER_DEFERRED_UPDATE, 5000, nullptr);
+                    SetTimer(hwnd, ID_TIMER_DEFERRED_UPDATE, 2000, nullptr);
                     return 0;
                 }
                 ExecutePendingUpdateAndExit();
                 return 0;
             }
             if (g_app.state.waitingAntigravityExit) {
-                SetTimer(hwnd, ID_TIMER_DEFERRED_UPDATE, 5000, nullptr);
+                SetTimer(hwnd, ID_TIMER_DEFERRED_UPDATE, 2000, nullptr);
             }
         } else {
             // Preserve update state across stats/service refreshes
@@ -2911,9 +3140,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::lock_guard<std::mutex> lk(g_app.cfgMutex);
                     agPath = g_app.cfg.antigravityPath;
                 }
-                if (agPath.empty() || !IsProcessRunningByPath(agPath)) {
+                auto pids = agPath.empty() ? std::vector<DWORD>{} : FindProcessesByPath(agPath);
+                if (pids.empty()) {
                     KillTimer(hwnd, ID_TIMER_DEFERRED_UPDATE);
+                    g_app.runningAntigravityPids.clear();
                     ExecutePendingUpdateAndExit();
+                } else if (pids != g_app.runningAntigravityPids) {
+                    g_app.runningAntigravityPids = std::move(pids);
+                    if (g_app.updatePopup && g_app.updatePhase == UpdatePhase::Waiting) {
+                        SyncUpdatePopup();
+                    }
                 }
             } else {
                 KillTimer(hwnd, ID_TIMER_DEFERRED_UPDATE);
@@ -3007,7 +3243,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             StartCheckUpdateWorker(false);
             break;
         case ID_BTN_UPDATE_NOW:
-            StartDownloadAndApplyWorker();
+            if (g_app.state.updateAvailable) {
+                StartDownloadAndApplyWorker();
+            } else if (g_app.postUpdateNotice) {
+                const auto notice = *g_app.postUpdateNotice;
+                if (notice.state == L"succeeded") {
+                    AcknowledgePostUpdateNotice();
+                } else {
+                    g_app.updateError = notice.detail;
+                    g_app.updatePhase = UpdatePhase::DownloadFailed;
+                    AcknowledgePostUpdateNotice();
+                    ShowUpdatePopup(true);
+                }
+            }
             break;
         case ID_BTN_OPEN_PRICING: {
             std::wstring pricing = GetPricingJsonPath(g_app.cfg);
@@ -3169,6 +3417,403 @@ int RunSelfTest(const std::wstring& localFeedDir) {
     return 0;
 }
 
+struct ProgressWindowState {
+    std::wstring statusPath;
+    UpdateStatusInfo status;
+    bool hasStatus = false;
+    ULONGLONG workerDeadSince = 0;
+    ULONGLONG succeededAt = 0;
+    HWND hwnd = nullptr;
+    HWND lblTitle = nullptr;
+    HWND lblSub = nullptr;
+    HWND lblStep = nullptr;
+    HWND lblDetail = nullptr;
+    HWND btnRetry = nullptr;
+    HWND btnLog = nullptr;
+    HWND btnPanel = nullptr;
+    HWND btnClose = nullptr;
+};
+
+ProgressWindowState g_progress;
+
+void SyncProgressWindowUi() {
+    if (!g_progress.hwnd) return;
+    const auto& s = g_progress.status;
+    const bool isSucceeded = s.state == L"succeeded";
+    const bool isFailed = s.state == L"failed";
+    const bool isRollingBack = s.state == L"rolling_back";
+
+    std::wstring title = L"正在升级 Gravity Guardian";
+    if (isSucceeded) title = L"升级完成";
+    else if (isFailed) title = s.rolledBack ? L"升级未完成（已回滚）" : L"升级未完成";
+    else if (isRollingBack) title = L"正在安全回滚";
+
+    std::wstring sub = L"Gravity Guardian";
+    if (!s.fromVersion.empty() && !s.targetVersion.empty()) {
+        sub = L"v" + s.fromVersion + L" → v" + s.targetVersion;
+    } else if (!s.targetVersion.empty()) {
+        sub = L"目标版本 v" + s.targetVersion;
+    }
+
+    std::wstring step = L"正在准备升级…";
+    if (s.state == L"starting") step = L"正在启动更新程序…";
+    else if (s.state == L"waiting_panel") step = L"正在等待旧版面板退出…";
+    else if (s.state == L"waiting_antigravity") step = L"正在确认 Antigravity 已退出…";
+    else if (s.state == L"verifying") step = L"正在校验更新包 SHA-256…";
+    else if (s.state == L"extracting") step = L"正在解压并校验更新文件…";
+    else if (s.state == L"stopping_service") step = L"正在停止旧审批服务并备份当前版本…";
+    else if (s.state == L"replacing") step = L"正在写入新版本文件并校验…";
+    else if (s.state == L"starting_service" || s.state == L"verifying_health") step = L"正在启动新版审批服务并验证健康状态…";
+    else if (s.state == L"rolling_back") step = L"升级未通过校验，正在安全回滚至旧版本…";
+    else if (s.state == L"succeeded") step = s.targetVersion.empty() ? L"升级完成" : (L"已成功升级至 v" + s.targetVersion);
+    else if (s.state == L"failed") step = L"升级未完成";
+    else if (!s.message.empty()) step = s.message;
+
+    if (!isSucceeded && !isFailed && s.stepIndex > 0 && s.totalSteps > 0) {
+        step = L"[" + std::to_wstring(s.stepIndex) + L"/" + std::to_wstring(s.totalSteps) + L"] " + step;
+    }
+
+    std::wstring detail = s.detail;
+    if (isFailed && detail.empty()) {
+        detail = L"请打开更新日志查看详细错误信息。";
+    } else if (!isFailed && !isSucceeded && detail.empty()) {
+        detail = L"升级期间请勿关闭电脑，完成后将自动打开新版面板。";
+    }
+
+    SetWindowTextW(g_progress.hwnd, title.c_str());
+    SetWindowTextW(g_progress.lblTitle, title.c_str());
+    SetWindowTextW(g_progress.lblSub, sub.c_str());
+    SetWindowTextW(g_progress.lblStep, step.c_str());
+    SetWindowTextW(g_progress.lblDetail, detail.c_str());
+
+    const bool canRetry = isFailed && !s.zipPath.empty() && !s.expectedSha256.empty() && !s.applyScriptPath.empty();
+    const bool hasLog = isFailed && !s.logPath.empty() && FileExists(s.logPath);
+    auto place = [&](HWND ctrl, HFONT font, int x, int y, int w, int h, bool visible = true) {
+        if (reinterpret_cast<HFONT>(SendMessageW(ctrl, WM_GETFONT, 0, 0)) != font) {
+            SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        }
+        SetWindowPos(ctrl, nullptr, Scale(g_progress.hwnd, x), Scale(g_progress.hwnd, y),
+                     Scale(g_progress.hwnd, w), Scale(g_progress.hwnd, h),
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    };
+
+    place(g_progress.btnClose, g_app.fontRegular, 322, 12, 26, 26, isFailed || isSucceeded);
+    place(g_progress.lblTitle, g_app.fontDialogTitle, 68, 18, 246, 24);
+    place(g_progress.lblSub, g_app.fontSmallLatin, 68, 43, 246, 16);
+    place(g_progress.lblStep, g_app.fontBold, 20, 82, 320, 20);
+    place(g_progress.lblDetail, g_app.fontSmall, 20, 140, 320, 44);
+    place(g_progress.btnRetry, g_app.fontBold, 20, 202, 102, 28, isFailed && canRetry);
+    EnableWindow(g_progress.btnRetry, isFailed && canRetry);
+    place(g_progress.btnLog, g_app.fontSmall, (isFailed && canRetry) ? 130 : 20, 202, 98, 28, isFailed && hasLog);
+    const int panelX = (isFailed && canRetry) ? (hasLog ? 236 : 130) : (hasLog ? 126 : 20);
+    const int panelW = 340 - panelX;
+    place(g_progress.btnPanel, g_app.fontSmall, panelX, 202, panelW, 28, isFailed);
+    RedrawWindow(g_progress.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+void PaintProgressWindow(HWND hwnd, HDC hdc) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    FillRect(hdc, &client, g_app.brushCard);
+    auto S = [&](int dip) { return Scale(hwnd, dip); };
+    FillRoundedRect(hdc, client, S(22), RGB(255, 255, 255), kBorder);
+
+    const auto& s = g_progress.status;
+    const bool isSucceeded = s.state == L"succeeded";
+    const bool isFailed = s.state == L"failed";
+    const bool isRollingBack = s.state == L"rolling_back";
+
+    const COLORREF accent = isFailed ? kRed : (isSucceeded ? kGreen : (isRollingBack ? RGB(217, 119, 6) : kBlue));
+    const COLORREF badge = isFailed ? RGB(254, 242, 242) : (isSucceeded ? RGB(235, 249, 242) : RGB(238, 245, 255));
+    const int iconId = isFailed ? ID_ICON_UPDATE_ERROR : (isSucceeded ? ID_ICON_UPDATE_SUCCESS : ID_BTN_CHECK_UPDATE);
+    FillRoundedRect(hdc, {S(20), S(20), S(58), S(58)}, S(20), badge, badge);
+    DrawLineIcon(hdc, {S(30), S(30), S(48), S(48)}, iconId, accent);
+
+    // Progress bar track
+    const RECT track{S(20), S(112), S(340), S(124)};
+    FillRoundedRect(hdc, track, S(12), RGB(235, 238, 244), RGB(235, 238, 244));
+    int pct = std::clamp(s.percent, 0, 100);
+    if (!isFailed && !isSucceeded && pct < 8) pct = 8;
+    if (pct > 0) {
+        const int fillWidth = std::max(S(12), MulDiv(track.right - track.left, pct, 100));
+        const RECT fill{track.left, track.top, std::min(track.right, track.left + fillWidth), track.bottom};
+        FillRoundedRect(hdc, fill, S(12), accent, accent);
+    }
+}
+
+void RelaunchOriginalPanelFromProgress() {
+    const auto& s = g_progress.status;
+    std::wstring exe = s.panelExePath;
+    if (exe.empty() || !FileExists(exe)) {
+        std::wstring portableCandidate = JoinPath(GetDirectoryName(s.pluginDir), L"GravityGuardian.exe");
+        exe = FileExists(portableCandidate) ? portableCandidate : JoinPath(s.pluginDir, L"app\\GravityGuardian.exe");
+    }
+    if (!exe.empty() && FileExists(exe)) {
+        std::wstring args;
+        if (!FileExists(JoinPath(GetDirectoryName(exe), L"portable.json")) && !s.pluginDir.empty() && !s.dataDir.empty()) {
+            args = L"--plugin-dir \"" + s.pluginDir + L"\" --data-dir \"" + s.dataDir + L"\"";
+            if (!s.geminiRoot.empty()) args += L" --gemini-root \"" + s.geminiRoot + L"\"";
+        }
+        LaunchDetached(exe, args, GetDirectoryName(exe), false);
+    }
+}
+
+LRESULT CALLBACK UpdateProgressProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_progress.hwnd = hwnd;
+        g_app.hwnd = hwnd;
+        ConfigureFramelessWindow(hwnd);
+        g_app.brushBg = CreateSolidBrush(kBackground);
+        g_app.brushCard = CreateSolidBrush(RGB(255, 255, 255));
+        CreateFonts(hwnd);
+        LoadPanelIcons(hwnd);
+
+        auto label = [&](DWORD style = SS_LEFT) {
+            return CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_NOPREFIX | style,
+                                   0, 0, 0, 0, hwnd, nullptr, g_app.hInst, nullptr);
+        };
+        auto button = [&](const wchar_t* text, int id) {
+            HWND control = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                                           0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_app.hInst, nullptr);
+            SetWindowSubclass(control, ControlSubclass, 1, 0);
+            return control;
+        };
+
+        g_progress.lblTitle = label();
+        g_progress.lblSub = label();
+        g_progress.lblStep = label(SS_ENDELLIPSIS);
+        g_progress.lblDetail = label();
+        g_progress.btnClose = button(L"关闭", ID_PROGRESS_CLOSE);
+        g_progress.btnRetry = button(L"重试升级", ID_PROGRESS_RETRY);
+        g_progress.btnLog = button(L"打开日志", ID_PROGRESS_LOG);
+        g_progress.btnPanel = button(L"返回面板", ID_PROGRESS_PANEL);
+
+        SyncProgressWindowUi();
+        SetTimer(hwnd, ID_TIMER_UPDATE_PROGRESS, 250, nullptr);
+        return 0;
+    }
+    case WM_NCCALCSIZE:
+    case WM_NCPAINT:
+        return 0;
+    case WM_NCACTIVATE:
+        return TRUE;
+    case WM_NCHITTEST: {
+        POINT point{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        ScreenToClient(hwnd, &point);
+        if (point.y >= 0 && point.y < Scale(hwnd, 56) &&
+            ChildWindowFromPointEx(hwnd, point, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED) == hwnd) {
+            return HTCAPTION;
+        }
+        return HTCLIENT;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        if (client.right > 0 && client.bottom > 0) {
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, client.right, client.bottom) : nullptr;
+            if (mem && bmp) {
+                HGDIOBJ old = SelectObject(mem, bmp);
+                PaintProgressWindow(hwnd, mem);
+                BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+            } else {
+                if (mem) DeleteDC(mem);
+                PaintProgressWindow(hwnd, hdc);
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM:
+        DrawOwnerButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        HWND ctrl = reinterpret_cast<HWND>(lParam);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, (ctrl == g_progress.lblSub || ctrl == g_progress.lblDetail) ? kSecondary : kText);
+        return reinterpret_cast<LRESULT>(g_app.brushCard);
+    }
+    case WM_TIMER:
+        if (wParam == ID_TIMER_UPDATE_PROGRESS) {
+            UpdateStatusInfo latest;
+            if (ReadUpdateStatus(g_progress.statusPath, latest)) {
+                g_progress.status = std::move(latest);
+                g_progress.hasStatus = true;
+            }
+            auto& s = g_progress.status;
+            const bool isTerminal = s.state == L"succeeded" || s.state == L"failed";
+            if (!isTerminal && s.workerPid != 0) {
+                bool alive = false;
+                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, s.workerPid);
+                if (proc) {
+                    DWORD code = 0;
+                    if (GetExitCodeProcess(proc, &code) && code == STILL_ACTIVE) alive = true;
+                    CloseHandle(proc);
+                }
+                if (!alive) {
+                    if (g_progress.workerDeadSince == 0) {
+                        g_progress.workerDeadSince = GetTickCount64();
+                    } else if (GetTickCount64() - g_progress.workerDeadSince >= 1500) {
+                        UpdateStatusInfo recheck;
+                        if (ReadUpdateStatus(g_progress.statusPath, recheck)) {
+                            g_progress.status = std::move(recheck);
+                        }
+                        if (g_progress.status.state != L"succeeded" && g_progress.status.state != L"failed") {
+                            g_progress.status.state = L"failed";
+                            g_progress.status.message = L"更新进程意外退出";
+                            if (g_progress.status.detail.empty()) {
+                                g_progress.status.detail = L"后台更新脚本提前终止，请打开日志查看详细信息。";
+                            }
+                            WriteUpdateStatus(g_progress.statusPath, g_progress.status);
+                        }
+                    }
+                } else {
+                    g_progress.workerDeadSince = 0;
+                }
+            } else {
+                g_progress.workerDeadSince = 0;
+            }
+
+            if (g_progress.status.state == L"succeeded") {
+                if (g_progress.succeededAt == 0) g_progress.succeededAt = GetTickCount64();
+                else if (GetTickCount64() - g_progress.succeededAt >= 1200) {
+                    KillTimer(hwnd, ID_TIMER_UPDATE_PROGRESS);
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+            } else {
+                g_progress.succeededAt = 0;
+            }
+            SyncProgressWindowUi();
+        }
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case ID_PROGRESS_RETRY: {
+            const auto s = g_progress.status;
+            std::wstring err;
+            g_progress.workerDeadSince = 0;
+            g_progress.succeededAt = 0;
+            if (!LaunchApplyUpdate(
+                    s.zipPath, s.expectedSha256, s.applyScriptPath,
+                    s.pluginDir, s.dataDir, true, err,
+                    s.fromVersion, s.targetVersion, s.geminiRoot, false)) {
+                MessageBoxW(hwnd, err.c_str(), L"重试升级失败", MB_OK | MB_ICONERROR);
+            } else {
+                ReadUpdateStatus(g_progress.statusPath, g_progress.status);
+                SyncProgressWindowUi();
+            }
+            return 0;
+        }
+        case ID_PROGRESS_LOG:
+            if (!g_progress.status.logPath.empty()) OpenPathWithShell(g_progress.status.logPath);
+            return 0;
+        case ID_PROGRESS_PANEL:
+            RelaunchOriginalPanelFromProgress();
+            DestroyWindow(hwnd);
+            return 0;
+        case ID_PROGRESS_CLOSE:
+        case IDCANCEL:
+            if (g_progress.status.state == L"failed") RelaunchOriginalPanelFromProgress();
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (g_progress.status.state != L"succeeded" && g_progress.status.state != L"failed") return 0;
+        if (g_progress.status.state == L"failed") RelaunchOriginalPanelFromProgress();
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, ID_TIMER_UPDATE_PROGRESS);
+        for (HFONT f : {g_app.fontTitle, g_app.fontHeading, g_app.fontBold, g_app.fontRegular, g_app.fontSmall, g_app.fontSmallLatin, g_app.fontMetric, g_app.fontSubMetric, g_app.fontDialogTitle}) {
+            if (f) DeleteObject(f);
+        }
+        for (HBRUSH b : {g_app.brushBg, g_app.brushCard}) {
+            if (b) DeleteObject(b);
+        }
+        for (HICON ic : {g_app.iconAppSmall, g_app.iconAppLarge, g_app.iconNormal, g_app.iconGray}) {
+            if (ic) DestroyIcon(ic);
+        }
+        g_app.brandBitmap.reset();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int RunUpdateProgressWindow(HINSTANCE hInst, const std::wstring& statusPath) {
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    g_app.hInst = hInst;
+    g_progress.statusPath = statusPath;
+    g_progress.hasStatus = ReadUpdateStatus(statusPath, g_progress.status);
+    if (!g_progress.hasStatus) {
+        g_progress.status.state = L"starting";
+        g_progress.status.percent = 5;
+        g_progress.status.message = L"正在启动更新程序…";
+    }
+
+    Gdiplus::GdiplusStartupInput graphicsInput;
+    ULONG_PTR graphicsToken = 0;
+    if (Gdiplus::GdiplusStartup(&graphicsToken, &graphicsInput, nullptr) != Gdiplus::Ok) return 1;
+
+    constexpr wchar_t progressClass[] = L"GravityGuardianUpdateProgress";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = UpdateProgressProc;
+    wc.hInstance = hInst;
+    wc.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = progressClass;
+    RegisterClassExW(&wc);
+
+    UINT dpi = GetDpiForSystem();
+    if (dpi == 0) dpi = 96;
+    const int width = MulDiv(360, static_cast<int>(dpi), 96);
+    const int height = MulDiv(248, static_cast<int>(dpi), 96);
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const int x = (wa.left + wa.right - width) / 2;
+    const int y = (wa.top + wa.bottom - height) / 2;
+
+    HWND hwnd = CreateWindowExW(
+        kPanelExStyle, progressClass, L"正在升级 Gravity Guardian",
+        kPanelStyle, x, y, width, height,
+        nullptr, nullptr, hInst, nullptr);
+    if (!hwnd) {
+        Gdiplus::GdiplusShutdown(graphicsToken);
+        return 1;
+    }
+
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (IsDialogMessageW(hwnd, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    Gdiplus::GdiplusShutdown(graphicsToken);
+    return static_cast<int>(msg.wParam);
+}
+
 } // namespace
 } // namespace panel
 
@@ -3180,7 +3825,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool minimized = false;
     bool selfTest = false;
-    std::wstring optPlugin, optData, optGemini, optLocalFeed;
+    std::wstring optPlugin, optData, optGemini, optLocalFeed, optUpdateProgress;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
@@ -3190,8 +3835,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         else if (a == L"--data-dir" && i + 1 < argc) optData = argv[++i];
         else if (a == L"--gemini-root" && i + 1 < argc) optGemini = argv[++i];
         else if (a == L"--local-feed" && i + 1 < argc) optLocalFeed = argv[++i];
+        else if (a == L"--update-progress" && i + 1 < argc) optUpdateProgress = argv[++i];
     }
     if (argv) LocalFree(argv);
+
+    if (!optUpdateProgress.empty()) {
+        return RunUpdateProgressWindow(hInst, optUpdateProgress);
+    }
 
     if (selfTest) {
         if (!optPlugin.empty() && !optData.empty() && !optGemini.empty()) {

@@ -636,11 +636,13 @@ CommandResult RunHiddenCommand(
     return res;
 }
 
-bool LaunchDetached(
+bool LaunchDetachedWithPid(
     const std::wstring& exe,
     const std::wstring& args,
     const std::wstring& workDir,
-    bool hidden) {
+    bool hidden,
+    DWORD* outPid) {
+    if (outPid) *outPid = 0;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -663,24 +665,33 @@ bool LaunchDetached(
         &si,
         &pi);
     if (!ok) return false;
+    if (outPid) *outPid = pi.dwProcessId;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
 }
 
-bool IsProcessRunningByPath(const std::wstring& exePath) {
-    if (exePath.empty()) return false;
-    std::wstring fullTarget(MAX_PATH, L'\0');
-    DWORD len = GetFullPathNameW(exePath.c_str(), MAX_PATH, fullTarget.data(), nullptr);
-    if (len > 0 && len < MAX_PATH) fullTarget.resize(len);
+bool LaunchDetached(
+    const std::wstring& exe,
+    const std::wstring& args,
+    const std::wstring& workDir,
+    bool hidden) {
+    return LaunchDetachedWithPid(exe, args, workDir, hidden, nullptr);
+}
+
+std::vector<DWORD> FindProcessesByPath(const std::wstring& exePath) {
+    std::vector<DWORD> pids;
+    if (exePath.empty()) return pids;
+    std::wstring fullTarget(MAX_PATH * 2, L'\0');
+    DWORD len = GetFullPathNameW(exePath.c_str(), static_cast<DWORD>(fullTarget.size()), fullTarget.data(), nullptr);
+    if (len > 0 && len < fullTarget.size()) fullTarget.resize(len);
     else fullTarget = exePath;
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
+    if (snap == INVALID_HANDLE_VALUE) return pids;
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
-    bool found = false;
     if (Process32FirstW(snap, &pe)) {
         do {
             HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
@@ -689,16 +700,50 @@ bool IsProcessRunningByPath(const std::wstring& exePath) {
                 DWORD pathLen = static_cast<DWORD>(std::size(procPath));
                 if (QueryFullProcessImageNameW(proc, 0, procPath, &pathLen)) {
                     if (_wcsicmp(procPath, fullTarget.c_str()) == 0) {
-                        found = true;
+                        pids.push_back(pe.th32ProcessID);
                     }
                 }
                 CloseHandle(proc);
-                if (found) break;
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return found;
+    return pids;
+}
+
+bool IsProcessRunningByPath(const std::wstring& exePath) {
+    return !FindProcessesByPath(exePath).empty();
+}
+
+bool TerminateProcessesByPath(const std::wstring& exePath, DWORD waitMs) {
+    const DWORD selfPid = GetCurrentProcessId();
+    const auto pids = FindProcessesByPath(exePath);
+    if (pids.empty()) return true;
+
+    std::vector<HANDLE> handles;
+    handles.reserve(pids.size());
+    for (DWORD pid : pids) {
+        if (pid == 0 || pid == selfPid) continue;
+        HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (proc) {
+            TerminateProcess(proc, 1);
+            handles.push_back(proc);
+        }
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + waitMs;
+    for (HANDLE proc : handles) {
+        const ULONGLONG now = GetTickCount64();
+        const DWORD remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+        WaitForSingleObject(proc, remaining);
+        CloseHandle(proc);
+    }
+
+    while (GetTickCount64() < deadline) {
+        if (FindProcessesByPath(exePath).empty()) return true;
+        Sleep(100);
+    }
+    return FindProcessesByPath(exePath).empty();
 }
 
 namespace {

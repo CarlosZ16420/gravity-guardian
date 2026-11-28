@@ -298,6 +298,70 @@ int wmain(int argc, wchar_t** argv) {
     g_app.state.waitingAntigravityExit = false;
     g_app.state.detailedLogs = false;
     SyncControlsToUi();
+
+    // Verify post-update success & failure banner state and dismissal, plus pending ZIP & status persistence.
+    const auto updateTestDir = JoinPath(GetDirectoryName(GetExecutablePath()), L"update-state-tests");
+    EnsureDirectoryTree(updateTestDir);
+    UpdateStatusInfo stWrite;
+    stWrite.state = L"succeeded";
+    stWrite.fromVersion = L"0.6.7";
+    stWrite.targetVersion = PANEL_VERSION_WIDE;
+    stWrite.stepIndex = 7;
+    stWrite.totalSteps = 7;
+    stWrite.percent = 100;
+    stWrite.message = L"已成功升级";
+    stWrite.detail = L"测试详情";
+    stWrite.rolledBack = false;
+    stWrite.workerPid = GetCurrentProcessId();
+    const auto statusFile = JoinPath(updateTestDir, L"update-status.json");
+    check(WriteUpdateStatus(statusFile, stWrite), "update status file writes atomically");
+    UpdateStatusInfo stRead;
+    check(ReadUpdateStatus(statusFile, stRead) && stRead.state == L"succeeded" &&
+          stRead.fromVersion == L"0.6.7" && stRead.targetVersion == PANEL_VERSION_WIDE &&
+          stRead.workerPid == GetCurrentProcessId() && !stRead.acknowledged,
+          "update status roundtrip preserves all metadata");
+
+    const std::string pendingPayload = "pending-update-zip-content";
+    std::wstring pendingSha;
+    ComputeBufferSha256Hex(pendingPayload.data(), pendingPayload.size(), pendingSha);
+    const auto pendingZip = JoinPath(updateTestDir, L"pending.zip");
+    WriteFileUtf8Atomic(pendingZip, pendingPayload);
+    UpdateManifest pendingManifest;
+    pendingManifest.version = L"999.0.0";
+    pendingManifest.assetName = L"pending.zip";
+    pendingManifest.sha256 = pendingSha;
+    pendingManifest.sizeBytes = pendingPayload.size();
+    std::wstring reusedZip;
+    check(SavePendingUpdate(updateTestDir, pendingManifest, pendingZip) &&
+          LoadVerifiedPendingUpdate(updateTestDir, L"999.0.0", pendingSha, reusedZip) &&
+          SamePanelPath(reusedZip, pendingZip) &&
+          !LoadVerifiedPendingUpdate(updateTestDir, L"999.0.0", std::wstring(64, L'0'), reusedZip),
+          "pending update ZIP cache reuses verified package and rejects hash mismatch");
+
+    const auto selfPids = FindProcessesByPath(GetExecutablePath());
+    check(std::find(selfPids.begin(), selfPids.end(), GetCurrentProcessId()) != selfPids.end(),
+          "process lookup finds running executable PIDs by path");
+
+    g_app.postUpdateNotice = stRead;
+    g_app.postUpdateStatusPath = statusFile;
+    SyncControlsToUi();
+    GetWindowTextW(g_app.lblUpdateBanner, name, static_cast<int>(std::size(name)));
+    check(HasUpdateBanner() && std::wstring(name).find(L"已成功升级") != std::wstring::npos &&
+          (GetWindowLongW(g_app.lblUpdateBanner, GWL_STYLE) & WS_VISIBLE) != 0,
+          "post-update success notice displays confirmation banner");
+    AcknowledgePostUpdateNotice();
+    UpdateStatusInfo stAck;
+    check(!HasUpdateBanner() && ReadUpdateStatus(statusFile, stAck) && stAck.acknowledged,
+          "acknowledging post-update banner hides it and persists acknowledgment");
+
+    g_app.runningAntigravityPids = {1234, 5678};
+    g_app.updatePhase = UpdatePhase::Waiting;
+    const auto waitNotice = GetUpdateNotice();
+    check(waitNotice.showSecondary && waitNotice.detail.find(L"2 个 Antigravity 进程") != std::wstring::npos &&
+          waitNotice.detail.find(L"1234") != std::wstring::npos,
+          "waiting phase surfaces lingering Antigravity PIDs and force-close action");
+    g_app.runningAntigravityPids.clear();
+    g_app.updatePhase = UpdatePhase::Idle;
     g_app.cfg.antigravityPath.clear();
     g_app.cfg.autostart = false;
     SyncStatsToUi();

@@ -68,7 +68,9 @@ bool HttpDownloadToFileOrMemory(
     std::string* outMemory,
     const std::wstring& destFile,
     uint64_t maxBytes,
-    std::wstring& outError) {
+    std::wstring& outError,
+    uint64_t knownTotalBytes = 0,
+    const DownloadProgressCallback& onProgress = {}) {
 
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
@@ -153,6 +155,15 @@ bool HttpDownloadToFileOrMemory(
             break;
         }
 
+        uint64_t totalBytes = knownTotalBytes;
+        wchar_t contentLengthBuf[64]{};
+        DWORD contentLengthBytes = sizeof(contentLengthBuf);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH,
+                                WINHTTP_HEADER_NAME_BY_INDEX, contentLengthBuf, &contentLengthBytes, WINHTTP_NO_HEADER_INDEX)) {
+            uint64_t headerLen = std::wcstoull(contentLengthBuf, nullptr, 10);
+            if (headerLen > 0) totalBytes = headerLen;
+        }
+
         if (!destFile.empty()) {
             std::wstring dir = GetDirectoryName(destFile);
             if (!dir.empty()) EnsureDirectoryTree(dir);
@@ -166,6 +177,10 @@ bool HttpDownloadToFileOrMemory(
         }
 
         uint64_t totalRead = 0;
+        uint64_t lastReportedBytes = 0;
+        ULONGLONG lastReportTick = GetTickCount64();
+        if (onProgress) onProgress(0, totalBytes);
+
         std::vector<char> buf(65536);
         bool streamErr = false;
         for (;;) {
@@ -201,12 +216,21 @@ bool HttpDownloadToFileOrMemory(
                 } else if (outMemory) {
                     outMemory->append(buf.data(), got);
                 }
+                if (onProgress) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (totalRead - lastReportedBytes >= 262144ULL || now - lastReportTick >= 100ULL) {
+                        lastReportedBytes = totalRead;
+                        lastReportTick = now;
+                        onProgress(totalRead, totalBytes);
+                    }
+                }
                 avail -= got;
             }
             if (streamErr) break;
         }
         if (!streamErr) {
             if (hFile != INVALID_HANDLE_VALUE) FlushFileBuffers(hFile);
+            if (onProgress) onProgress(totalRead, totalBytes > 0 ? totalBytes : totalRead);
             ok = true;
         }
     } while (false);
@@ -425,7 +449,8 @@ bool DownloadAndVerifyUpdate(
     const UpdateManifest& manifest,
     const std::wstring& stagingDir,
     std::wstring& outZipPath,
-    std::wstring& outError) {
+    std::wstring& outError,
+    DownloadProgressCallback onProgress) {
 
     outZipPath.clear();
     if (!IsSafeFileName(manifest.assetName) || !IsValidSha256Hex(manifest.sha256)) {
@@ -443,28 +468,36 @@ bool DownloadAndVerifyUpdate(
 
     if (!config.localFeedDirectory.empty()) {
         std::wstring srcZip = JoinPath(config.localFeedDirectory, manifest.assetName);
+        if (onProgress) onProgress(0, manifest.sizeBytes);
         if (!CopyFileW(srcZip.c_str(), partZip.c_str(), FALSE)) {
             outError = L"复制本地更新包失败: " + srcZip;
             return false;
         }
+        if (onProgress) onProgress(manifest.sizeBytes, manifest.sizeBytes);
     } else {
         std::wstring url = manifest.downloadUrl;
         if (url.empty()) {
             url = L"https://github.com/" + config.repository + L"/releases/latest/download/" + manifest.assetName;
         }
-        if (!HttpDownloadToFileOrMemory(url, nullptr, partZip, 512ULL * 1024ULL * 1024ULL, outError)) {
+        if (!HttpDownloadToFileOrMemory(url, nullptr, partZip, 512ULL * 1024ULL * 1024ULL, outError, manifest.sizeBytes, onProgress)) {
             return false;
         }
     }
 
     WIN32_FILE_ATTRIBUTE_DATA info{};
-    if (manifest.sizeBytes &&
-        (!GetFileAttributesExW(partZip.c_str(), GetFileExInfoStandard, &info) ||
-         ((static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow) != manifest.sizeBytes)) {
+    uint64_t actualSize = 0;
+    if (!GetFileAttributesExW(partZip.c_str(), GetFileExInfoStandard, &info)) {
+        DeleteFileW(partZip.c_str());
+        outError = L"无法读取已下载的更新包信息";
+        return false;
+    }
+    actualSize = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    if (manifest.sizeBytes && actualSize != manifest.sizeBytes) {
         DeleteFileW(partZip.c_str());
         outError = L"更新包大小与清单不一致";
         return false;
     }
+    if (onProgress) onProgress(actualSize, actualSize);
     std::wstring actualSha;
     if (!ComputeFileSha256Hex(partZip, actualSha, outError)) {
         DeleteFileW(partZip.c_str());
@@ -486,6 +519,158 @@ bool DownloadAndVerifyUpdate(
     return true;
 }
 
+namespace {
+
+std::wstring GetCurrentUtcIsoTimestamp() {
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    wchar_t buf[32]{};
+    std::swprintf(buf, std::size(buf), L"%04u-%02u-%02uT%02u:%02u:%02uZ",
+                  static_cast<unsigned>(st.wYear),
+                  static_cast<unsigned>(st.wMonth),
+                  static_cast<unsigned>(st.wDay),
+                  static_cast<unsigned>(st.wHour),
+                  static_cast<unsigned>(st.wMinute),
+                  static_cast<unsigned>(st.wSecond));
+    return buf;
+}
+
+bool SameNormalizedPath(const std::wstring& left, const std::wstring& right) {
+    if (left.empty() || right.empty()) return false;
+    wchar_t a[MAX_PATH * 2]{}, b[MAX_PATH * 2]{};
+    DWORD la = GetFullPathNameW(left.c_str(), static_cast<DWORD>(std::size(a)), a, nullptr);
+    DWORD lb = GetFullPathNameW(right.c_str(), static_cast<DWORD>(std::size(b)), b, nullptr);
+    if (la == 0 || la >= std::size(a) || lb == 0 || lb >= std::size(b)) {
+        return _wcsicmp(left.c_str(), right.c_str()) == 0;
+    }
+    return _wcsicmp(a, b) == 0;
+}
+
+bool CopyFileIfDifferent(const std::wstring& src, const std::wstring& dst) {
+    if (SameNormalizedPath(src, dst)) return FileExists(dst);
+    return CopyFileW(src.c_str(), dst.c_str(), FALSE) != FALSE;
+}
+
+void SetJsonString(JsonValue& obj, const char* key, const std::wstring& val) {
+    JsonValue j;
+    j.kind = JsonValue::Kind::String;
+    j.strVal = WideToUtf8(val);
+    obj.objVal.insert_or_assign(key, std::move(j));
+}
+
+void SetJsonInt(JsonValue& obj, const char* key, int64_t val) {
+    JsonValue j;
+    j.kind = JsonValue::Kind::Int;
+    j.intVal = val;
+    j.doubleVal = static_cast<double>(val);
+    obj.objVal.insert_or_assign(key, std::move(j));
+}
+
+void SetJsonBool(JsonValue& obj, const char* key, bool val) {
+    JsonValue j;
+    j.kind = JsonValue::Kind::Bool;
+    j.boolVal = val;
+    obj.objVal.insert_or_assign(key, std::move(j));
+}
+
+} // namespace
+
+bool ReadUpdateStatus(const std::wstring& statusPath, UpdateStatusInfo& out) {
+    out = UpdateStatusInfo{};
+    std::string raw;
+    if (!ReadFileUtf8(statusPath, raw)) return false;
+    JsonValue doc;
+    if (!JsonValue::Parse(raw, doc) || doc.kind != JsonValue::Kind::Object) return false;
+    out.state = doc.GetWide("state");
+    out.fromVersion = doc.GetWide("fromVersion");
+    out.targetVersion = doc.GetWide("targetVersion");
+    out.stepIndex = static_cast<int>(doc.GetInt64("stepIndex", 0));
+    out.totalSteps = static_cast<int>(doc.GetInt64("totalSteps", 7));
+    out.percent = static_cast<int>(doc.GetInt64("percent", 0));
+    out.message = doc.GetWide("message");
+    out.detail = doc.GetWide("detail");
+    out.rolledBack = doc.GetBool("rolledBack", false);
+    out.workerPid = static_cast<DWORD>(std::max<int64_t>(0, doc.GetInt64("workerPid", 0)));
+    out.panelExePath = doc.GetWide("panelExePath");
+    out.pluginDir = doc.GetWide("pluginDir");
+    out.dataDir = doc.GetWide("dataDir");
+    out.geminiRoot = doc.GetWide("geminiRoot");
+    out.zipPath = doc.GetWide("zipPath");
+    out.expectedSha256 = doc.GetWide("expectedSha256");
+    out.applyScriptPath = doc.GetWide("applyScriptPath");
+    out.logPath = doc.GetWide("logPath");
+    out.acknowledged = doc.GetBool("acknowledged", false);
+    out.updatedAt = doc.GetWide("updatedAt");
+    return !out.state.empty();
+}
+
+bool WriteUpdateStatus(const std::wstring& statusPath, const UpdateStatusInfo& info) {
+    JsonValue doc;
+    doc.kind = JsonValue::Kind::Object;
+    SetJsonString(doc, "state", info.state);
+    SetJsonString(doc, "fromVersion", info.fromVersion);
+    SetJsonString(doc, "targetVersion", info.targetVersion);
+    SetJsonInt(doc, "stepIndex", info.stepIndex);
+    SetJsonInt(doc, "totalSteps", info.totalSteps);
+    SetJsonInt(doc, "percent", info.percent);
+    SetJsonString(doc, "message", info.message);
+    SetJsonString(doc, "detail", info.detail);
+    SetJsonBool(doc, "rolledBack", info.rolledBack);
+    SetJsonInt(doc, "workerPid", static_cast<int64_t>(info.workerPid));
+    SetJsonString(doc, "panelExePath", info.panelExePath);
+    SetJsonString(doc, "pluginDir", info.pluginDir);
+    SetJsonString(doc, "dataDir", info.dataDir);
+    SetJsonString(doc, "geminiRoot", info.geminiRoot);
+    SetJsonString(doc, "zipPath", info.zipPath);
+    SetJsonString(doc, "expectedSha256", info.expectedSha256);
+    SetJsonString(doc, "applyScriptPath", info.applyScriptPath);
+    SetJsonString(doc, "logPath", info.logPath);
+    SetJsonBool(doc, "acknowledged", info.acknowledged);
+    SetJsonString(doc, "updatedAt", info.updatedAt.empty() ? GetCurrentUtcIsoTimestamp() : info.updatedAt);
+    return WriteFileUtf8Atomic(statusPath, doc.Dump(true));
+}
+
+bool SavePendingUpdate(const std::wstring& updatesDir, const UpdateManifest& manifest, const std::wstring& zipPath) {
+    if (updatesDir.empty() || zipPath.empty() || manifest.version.empty() || !IsValidSha256Hex(manifest.sha256)) {
+        return false;
+    }
+    EnsureDirectoryTree(updatesDir);
+    JsonValue doc;
+    doc.kind = JsonValue::Kind::Object;
+    SetJsonString(doc, "version", manifest.version);
+    SetJsonString(doc, "assetName", manifest.assetName);
+    SetJsonString(doc, "sha256", manifest.sha256);
+    SetJsonInt(doc, "sizeBytes", static_cast<int64_t>(manifest.sizeBytes));
+    SetJsonString(doc, "zipPath", zipPath);
+    SetJsonString(doc, "savedAt", GetCurrentUtcIsoTimestamp());
+    return WriteFileUtf8Atomic(JoinPath(updatesDir, L"pending-update.json"), doc.Dump(true));
+}
+
+bool LoadVerifiedPendingUpdate(
+    const std::wstring& updatesDir,
+    const std::wstring& expectedVersion,
+    const std::wstring& expectedSha256,
+    std::wstring& outZipPath) {
+    outZipPath.clear();
+    if (updatesDir.empty() || expectedVersion.empty() || !IsValidSha256Hex(expectedSha256)) return false;
+    std::string raw;
+    JsonValue doc;
+    std::wstring pendingPath = JoinPath(updatesDir, L"pending-update.json");
+    if (!ReadFileUtf8(pendingPath, raw) || !JsonValue::Parse(raw, doc) || doc.kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    if (doc.GetWide("version") != expectedVersion) return false;
+    if (_wcsicmp(doc.GetWide("sha256").c_str(), expectedSha256.c_str()) != 0) return false;
+    std::wstring zipPath = doc.GetWide("zipPath");
+    if (zipPath.empty() || !FileExists(zipPath)) return false;
+    std::wstring actualSha;
+    std::wstring err;
+    if (!ComputeFileSha256Hex(zipPath, actualSha, err)) return false;
+    if (_wcsicmp(actualSha.c_str(), expectedSha256.c_str()) != 0) return false;
+    outZipPath = zipPath;
+    return true;
+}
+
 bool LaunchApplyUpdate(
     const std::wstring& zipPath,
     const std::wstring& expectedSha256,
@@ -493,7 +678,11 @@ bool LaunchApplyUpdate(
     const std::wstring& pluginDir,
     const std::wstring& dataDir,
     bool relaunchPanel,
-    std::wstring& outError) {
+    std::wstring& outError,
+    const std::wstring& fromVersion,
+    const std::wstring& targetVersion,
+    const std::wstring& geminiRoot,
+    bool launchProgressUi) {
 
     if (!FileExists(applyScriptSource)) {
         outError = L"缺少更新脚本 Apply-Update.ps1";
@@ -504,21 +693,61 @@ bool LaunchApplyUpdate(
     std::wstring stagedScript = JoinPath(updatesDir, L"apply-update.ps1");
     const auto helperName = L"Review-Mode.ps1";
     const auto helperSource = JoinPath(GetDirectoryName(applyScriptSource), helperName);
-    if (!CopyFileW(helperSource.c_str(), JoinPath(updatesDir, helperName).c_str(), FALSE)) {
+    if (!CopyFileIfDifferent(helperSource, JoinPath(updatesDir, helperName))) {
         outError = L"无法复制更新所需的 PowerShell 脚本";
         return false;
     }
-    if (!CopyFileW(applyScriptSource.c_str(), stagedScript.c_str(), FALSE)) {
+    if (!CopyFileIfDifferent(applyScriptSource, stagedScript)) {
         outError = L"无法复制更新事务脚本";
         return false;
     }
     {
         const auto helper = L"Portable.ps1";
-        if (!CopyFileW(JoinPath(GetDirectoryName(applyScriptSource), helper).c_str(), JoinPath(updatesDir, helper).c_str(), FALSE)) {
+        if (!CopyFileIfDifferent(JoinPath(GetDirectoryName(applyScriptSource), helper), JoinPath(updatesDir, helper))) {
             outError = L"无法复制免安装版更新脚本";
             return false;
         }
     }
+
+    std::wstring currentExe = GetExecutablePath();
+    std::wstring updaterUiExe = JoinPath(updatesDir, L"updater-ui.exe");
+    bool runningInUpdaterUi = SameNormalizedPath(currentExe, updaterUiExe);
+    if (!runningInUpdaterUi && !currentExe.empty() && FileExists(currentExe)) {
+        CopyFileW(currentExe.c_str(), updaterUiExe.c_str(), FALSE);
+    }
+
+    std::wstring statusPath = JoinPath(updatesDir, L"update-status.json");
+    std::wstring logPath = JoinPath(updatesDir, L"last-update.log");
+    UpdateStatusInfo prevStatus;
+    bool hadPrevStatus = ReadUpdateStatus(statusPath, prevStatus);
+
+    UpdateStatusInfo status;
+    status.state = L"starting";
+    status.fromVersion = !fromVersion.empty() ? fromVersion : (hadPrevStatus ? prevStatus.fromVersion : std::wstring(PANEL_VERSION_WIDE));
+    status.targetVersion = !targetVersion.empty() ? targetVersion : (hadPrevStatus ? prevStatus.targetVersion : L"");
+    status.stepIndex = 0;
+    status.totalSteps = 7;
+    status.percent = 5;
+    status.message = L"正在启动更新程序…";
+    status.rolledBack = false;
+    status.workerPid = 0;
+    if (!runningInUpdaterUi) {
+        status.panelExePath = currentExe;
+    } else if (hadPrevStatus && !prevStatus.panelExePath.empty()) {
+        status.panelExePath = prevStatus.panelExePath;
+    } else {
+        std::wstring portableCandidate = JoinPath(GetDirectoryName(pluginDir), L"GravityGuardian.exe");
+        status.panelExePath = FileExists(portableCandidate) ? portableCandidate : JoinPath(pluginDir, L"app\\GravityGuardian.exe");
+    }
+    status.pluginDir = pluginDir;
+    status.dataDir = dataDir;
+    status.geminiRoot = !geminiRoot.empty() ? geminiRoot : (hadPrevStatus ? prevStatus.geminiRoot : L"");
+    status.zipPath = zipPath;
+    status.expectedSha256 = expectedSha256;
+    status.applyScriptPath = stagedScript;
+    status.logPath = logPath;
+    status.acknowledged = false;
+    WriteUpdateStatus(statusPath, status);
 
     wchar_t sysDir[MAX_PATH]{};
     GetSystemDirectoryW(sysDir, static_cast<DWORD>(std::size(sysDir)));
@@ -529,17 +758,29 @@ bool LaunchApplyUpdate(
     }
 
     DWORD pid = GetCurrentProcessId();
-    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + stagedScript + L"\"" +
-                        L" -WaitPid " + std::to_wstring(pid) +
+    std::wstring args = L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + stagedScript + L"\"" +
+                        L" -WaitPid " + (runningInUpdaterUi ? std::wstring(L"0") : std::to_wstring(pid)) +
                         L" -PackageZip \"" + zipPath + L"\"" +
                         L" -ExpectedSha256 \"" + expectedSha256 + L"\"" +
                         L" -PluginDirectory \"" + pluginDir + L"\"" +
-                        L" -DataDirectory \"" + dataDir + L"\"";
+                        L" -DataDirectory \"" + dataDir + L"\"" +
+                        L" -StatusFile \"" + statusPath + L"\"";
+    if (!status.fromVersion.empty()) args += L" -FromVersion \"" + status.fromVersion + L"\"";
+    if (!status.targetVersion.empty()) args += L" -TargetVersion \"" + status.targetVersion + L"\"";
     if (relaunchPanel) args += L" -RelaunchPanel";
 
-    if (!LaunchDetached(psExe, args, updatesDir, true)) {
+    DWORD workerPid = 0;
+    if (!LaunchDetachedWithPid(psExe, args, updatesDir, true, &workerPid)) {
         outError = L"无法启动独立更新进程";
         return false;
+    }
+
+    status.workerPid = workerPid;
+    WriteUpdateStatus(statusPath, status);
+
+    if (launchProgressUi && !runningInUpdaterUi && FileExists(updaterUiExe)) {
+        std::wstring uiArgs = L"--update-progress \"" + statusPath + L"\"";
+        LaunchDetached(updaterUiExe, uiArgs, updatesDir, false);
     }
     return true;
 }

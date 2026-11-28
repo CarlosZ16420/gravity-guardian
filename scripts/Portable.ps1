@@ -1,4 +1,4 @@
-# Internal portable lifecycle helpers, shared by the existing install/uninstall/update entry points.
+﻿# Internal portable lifecycle helpers, shared by the existing install/uninstall/update entry points.
 function Assert-PortablePath([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path).TrimEnd('\','/')
     if ($full -eq [IO.Path]::GetPathRoot($full).TrimEnd('\','/') -or $full.StartsWith('\\')) { throw 'Use a local application folder, not a drive root or network share' }
@@ -50,13 +50,22 @@ function Copy-PortableVerified([string]$Source, [string]$Destination) {
     }
 }
 
-function Assert-PortableHostStopped([string]$AntigravityPath = '', [string]$ConfigRoot = '') {
+function Assert-PortableHostStopped([string]$AntigravityPath = '', [string]$ConfigRoot = '', [int]$ProcessWaitSeconds = 0) {
     $defaultConfig=Join-Path $env:USERPROFILE '.gemini/config'
     $isDefault=!$ConfigRoot -or [IO.Path]::GetFullPath($ConfigRoot) -ieq [IO.Path]::GetFullPath($defaultConfig)
-    $running = @(Get-Process -Name Antigravity -ErrorAction SilentlyContinue | Where-Object {
-        $isDefault -or !$AntigravityPath -or ($_.Path -and $_.Path -ieq $AntigravityPath)
-    })
-    if ($running.Count) { throw 'Fully exit Antigravity before connecting, disconnecting or updating' }
+    $deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $ProcessWaitSeconds))
+    while ($true) {
+        $running = @(Get-Process -Name Antigravity -ErrorAction SilentlyContinue | Where-Object {
+            $isDefault -or !$AntigravityPath -or ($_.Path -and $_.Path -ieq $AntigravityPath)
+        })
+        if ($running.Count -eq 0) { return }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            $pidText = ($running | Select-Object -First 6 | ForEach-Object { $_.Id }) -join ', '
+            if ($running.Count -gt 6) { $pidText += ', ...' }
+            throw ("Fully exit Antigravity before connecting, disconnecting or updating (remaining processes: $($running.Count), PID: $pidText)")
+        }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 function Invoke-PortableCore($Layout, [string]$Command, [string]$ConfigPath = '', [switch]$Quiet) {
@@ -378,11 +387,25 @@ function Restore-PortableUpdate($Layout) {
     Remove-Item -LiteralPath $record -Force
 }
 
-function Update-Portable($Layout, [string]$PackageZip, [string]$ExpectedSha256, [int]$WaitPid, [switch]$RelaunchPanel, [switch]$SkipProcessCheck) {
-    if ((Get-FileHash -LiteralPath $PackageZip -Algorithm SHA256).Hash -ine $ExpectedSha256.Trim()) { throw 'Update package SHA-256 mismatch' }
+function Update-Portable($Layout, [string]$PackageZip, [string]$ExpectedSha256, [int]$WaitPid, [switch]$RelaunchPanel, [switch]$SkipProcessCheck, [scriptblock]$OnProgress = $null) {
+    $report = {
+        param([string]$State, [int]$StepIndex, [int]$Percent, [string]$Message, [string]$Detail = '')
+        if ($OnProgress) { & $OnProgress $State $StepIndex $Percent $Message $Detail }
+    }
+    if ($WaitPid -gt 0) {
+        & $report 'waiting_panel' 1 10 'Waiting for previous panel to exit' ''
+        $waiting = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
+        if ($waiting -and !$waiting.WaitForExit(15000)) { throw 'Panel did not exit before updating' }
+    }
     $manifest = Read-PortableJson $Layout.manifest
-    if (!$SkipProcessCheck) { Assert-PortableHostStopped $manifest.antigravityPath $manifest.configRoot }
+    if (!$SkipProcessCheck) {
+        & $report 'waiting_antigravity' 2 20 'Waiting for Antigravity to exit' ''
+        Assert-PortableHostStopped $manifest.antigravityPath $manifest.configRoot 8
+    }
+    & $report 'verifying' 3 30 'Verifying update package SHA-256' ''
+    if ((Get-FileHash -LiteralPath $PackageZip -Algorithm SHA256).Hash -ine $ExpectedSha256.Trim()) { throw 'Update package SHA-256 mismatch' }
     if (Test-Path -LiteralPath (Join-Path $Layout.data 'update-transaction.json')) { throw 'Finish the previous portable update recovery first' }
+    & $report 'extracting' 4 45 'Extracting and verifying update files' ''
     $id = [Guid]::NewGuid().ToString('N').Substring(0,8)
     $stage = Join-Path $Layout.root ('temp/u-'+$id)
     Assert-PortablePath $stage
@@ -425,10 +448,6 @@ function Update-Portable($Layout, [string]$PackageZip, [string]$ExpectedSha256, 
     if ($newPlugin.name -cne 'gravity-guardian' -or $newPlugin.version -cne $package.version -or (Get-FileHash -LiteralPath $nativeExe).Hash -ine $native.binarySha256) { throw 'Update program identity mismatch' }
     $version = & $nativeExe --version | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $version.protocol -cne $native.protocol -or $version.upstreamCommit -cne $native.upstreamCommit) { throw 'Updated Guardian failed its offline preflight' }
-    if ($WaitPid -gt 0) {
-        $waiting = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
-        if ($waiting -and !$waiting.WaitForExit(15000)) { throw 'Panel did not exit before updating' }
-    }
     $worker = Join-Path $Layout.data 'updates'
     New-Item -ItemType Directory -Path $worker -Force | Out-Null
     foreach ($name in @('Apply-Update.ps1','Review-Mode.ps1','Portable.ps1')) {
@@ -442,13 +461,16 @@ function Update-Portable($Layout, [string]$PackageZip, [string]$ExpectedSha256, 
     $record = Join-Path $Layout.data 'update-transaction.json'
     Write-PortableJson $record @{ portableRoot=$Layout.root; backup=('backups/update-'+$id); workerPid=$PID; workerStarted=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToFileTimeUtc().ToString() }
     try {
+        & $report 'stopping_service' 5 65 'Stopping previous approval service and backing up' ''
         if ($manifest) { Stop-PortableService $Layout; Clear-DelegatedProtectedGrants -ConfigRoot $manifest.configRoot -DataDirectory $Layout.data }
+        & $report 'replacing' 6 80 'Installing updated files and verifying' ''
         Move-Item -LiteralPath $Layout.app -Destination (Join-Path $backup 'app')
         Move-Item -LiteralPath (Join-Path $stage 'app') -Destination $Layout.app
         foreach ($name in @('GravityGuardian.exe','portable.json','README.md')) {
             $pending = Join-Path $stage $name
             [IO.File]::Replace($pending,(Join-Path $Layout.root $name),(Join-Path $backup ($name+'.swap')),$true)
         }
+        & $report 'starting_service' 7 92 'Starting updated approval service and checking health' ''
         if ($manifest -and (Read-PortableJson (Join-Path $manifest.pluginDirectory 'binding.json')).portableRoot -ieq $Layout.root) {
             Write-PortableRegistration $Layout $manifest.pluginDirectory
             Remove-Item -LiteralPath (Join-Path $Layout.data 'uninstalled') -Force -ErrorAction SilentlyContinue
@@ -466,9 +488,11 @@ function Update-Portable($Layout, [string]$PackageZip, [string]$ExpectedSha256, 
             if ((Split-Path $expired.FullName -Parent) -ine $backupsRoot) { throw 'Invalid backup cleanup target' }
             Remove-Item -LiteralPath $expired.FullName -Recurse -Force
         }
+        & $report 'succeeded' 7 100 ("Updated successfully to v$($package.version)") ''
         @{ ok=$true; storageMode='portable'; version=$package.version; programDirectory=$Layout.app } | ConvertTo-Json
     } catch {
         $failure=$_
+        & $report 'rolling_back' 6 85 'Update failed validation; rolling back to previous version' $failure.Exception.Message
         Restore-PortableUpdate $Layout
         throw $failure
     }

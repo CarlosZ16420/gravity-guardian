@@ -65,7 +65,16 @@ bool LaunchDetached(
     const std::wstring& workDir,
     bool hidden = false);
 
+bool LaunchDetachedWithPid(
+    const std::wstring& exe,
+    const std::wstring& args,
+    const std::wstring& workDir,
+    bool hidden,
+    DWORD* outPid);
+
+std::vector<DWORD> FindProcessesByPath(const std::wstring& exePath);
 bool IsProcessRunningByPath(const std::wstring& exePath);
+bool TerminateProcessesByPath(const std::wstring& exePath, DWORD waitMs = 5000);
 
 std::wstring GetAutostartCommand();
 bool IsAutostartMatching(const std::wstring& exePath);
