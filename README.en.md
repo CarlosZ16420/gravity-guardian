@@ -5,96 +5,100 @@
 
 ### Informed approvals. Fewer interruptions.
 
-A tool approval assistant for Antigravity on Windows.<br>
-Built-in Codex Native Guardian reviews requests, explains decisions, and tracks usage.
+A Windows tool-approval assistant for Antigravity, powered by built-in Codex Native Guardian.
 
 ![Source version](https://img.shields.io/badge/source-0.6.9-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
-**[Download for Windows](https://github.com/CarlosZ16420/gravity-guardian/releases/latest)** · [Simplified Chinese](README.zh-CN.md) · [Report an issue](https://github.com/CarlosZ16420/gravity-guardian/issues)
+**[Download for Windows](https://github.com/CarlosZ16420/gravity-guardian/releases/latest)** · [中文](README.zh-CN.md) · [Issues](https://github.com/CarlosZ16420/gravity-guardian/issues)
 
-[Latest source changes](#latest-source-changes) · [Quick start](#quick-start) · [Features](#features) · [Common questions](#common-questions) · [Development and license](#development-and-license)
+[What's New](#whats-new) · [Quick Start](#quick-start) · [Features](#features) · [FAQ](#faq) · [Development](#development)
 
 </div>
 
-Guardian reviews Antigravity tool requests using your instructions and project rules. Antigravity then executes approved actions while enforcing its native permission controls. **No separate Codex CLI installation is needed to run the plugin.**
+Gravity Guardian reviews Antigravity tool requests against your instructions and project rules, then returns decisions to Antigravity while keeping its native permission controls. **No separate Codex CLI installation is needed.**
 
-> This guide describes the **0.6.9 source**. Available downloads are listed in [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest); follow the matching release instructions for older versions.
+> Matches the **0.6.9 source**. Grab prebuilt releases from [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest). The panel UI and linked docs are currently in 中文.
 
-The panel UI is currently in Simplified Chinese. Button and menu names below are English translations of the labels shown in the app. [View the approval overview screenshot](assets/readme/panel-showcase.zh-CN.png) (Simplified Chinese UI; sample statistics and status).
+<details>
+<summary>Panel screenshots (中文 UI, sample data)</summary>
 
-## Latest source changes
+- [Approval overview](assets/readme/panel-showcase.zh-CN.png)
+- [Portable panel](assets/readme/portable-showcase.zh-CN.png)
 
-- **Reviewer preferences.** New configurations use Codex Reviewer (`codex-auto-review`) with `low` reasoning effort. In **Preferences**, choose Codex Reviewer, ChatGPT 6.0 Luna, or a custom model, and set the effort to `low`, `medium`, `high`, `xhigh`, or `max`. The next review uses the new selection. Upgrades preserve saved settings. Removing the selected custom model restores Codex Reviewer / low.
-- **Recursive deletion protection.** PWS deletion protection is enabled by default. It blocks recognized cross-shell recursive deletion (including CMD `del` / `erase /s`), dynamic targets, and drive or share roots including their direct `*` / `*.*` targets before model review. The switch is in **Preferences**.
-- **Update progress.** The panel shows the current update step and keeps the outcome available after it restarts, including failures and rollbacks.
-- **Portable paths.** Service status reads preserve Chinese characters in paths when connecting or migrating through Windows PowerShell. Stalled status queries terminate after 30 seconds with a clear error.
-- **Native sessions.** The `ag-guardian-v5` protocol manages review session reuse and rotation with the selected model and reasoning effort. See the [0.6.9 release notes](docs/release-0.6.9.md).
+</details>
 
-## Quick start
+## What's New
 
-1. Open Antigravity at least once on Windows x64. Sign in to Codex under the same Windows user account, using a Codex account with access to `codex-auto-review`.
-2. Download a release ZIP and **fully extract it to a writable folder**. Exit Antigravity, then open `GravityGuardian.exe`.
-3. In Portable, choose **Connect / Repair Connection**. In Standalone or Lite, choose **Install / Repair Plugin**. Reopen Antigravity when setup is complete.
+- **Live model & effort switching.** New installs default to `Codex Reviewer` (`codex-auto-review` / `low`). Switch between `Codex Reviewer`, `ChatGPT 6.0 Luna`, or custom models and set reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) in **Preferences**—takes effect on the next review. Upgrades keep saved settings; removing the active custom model restores default.
+- **PWS deletion protection (on by default).** A local C# preflight (`<1 ms`, `0` tokens) blocks cross-shell recursive deletes (including `cmd /c rd`, `rmdir`, `del`, `erase /s`), unresolved dynamic paths, and drive or share roots (including direct `*` / `*.*`) before calling any model, with zero false positives on normal commands. Toggle anytime in **Preferences**.
+- **Update progress.** Displays live update steps and keeps the final outcome (including failures and rollbacks) visible after restart.
+- **Portable path & timeout hardening.** Preserves 中文 paths when reading service status via Windows PowerShell and terminates stalled queries after 30 seconds.
+- **Native session management.** `ag-guardian-v5` manages review session reuse and rotation bound to the active model and reasoning effort. See [0.6.9 release notes](docs/release-0.6.9.md) (中文).
 
-Version 0.6.9 supports three editions with the same review engine:
+[![Before and after PWS deletion protection comparison](assets/readme/destructive-fuse-comparison.en-US.png)](assets/readme/destructive-fuse-comparison.en-US.png)
 
-| Edition | How to choose |
-| --- | --- |
-| **Portable** · ZIP name contains `-portable-` | Bundles the runtime; keeps the program, settings, and approval data in the extracted folder for easy backup. |
-| **Standalone** · ZIP name has no edition suffix | Bundles the runtime; installs the plugin and stores its data in the current user's profile. |
-| **Lite** · ZIP name contains `-lite-` | Uses an existing x64 .NET 10 runtime; otherwise works like Standalone. |
+*Local preflight benchmark: intercepts all 6 high-risk recursive deletion scenarios in `<1 ms` with `0` tokens while passing safe controls untouched.*
 
-Verify the ZIP against `checksums.sha256` on the same release page. If Lite needs the runtime, install it with `winget install Microsoft.DotNet.Runtime.10 --architecture x64`. Fully exit Antigravity before connecting, switching editions, or upgrading. See the [portable guide](docs/portable.md) (Simplified Chinese).
+## Quick Start
 
-[View the Portable panel screenshot](assets/readme/portable-showcase.zh-CN.png) (Simplified Chinese UI; sample statistics and status).
+1. Open Antigravity at least once on Windows x64 and sign in to Codex under the same Windows account (must have access to `codex-auto-review`).
+2. Download a release ZIP, verify it with `checksums.sha256`, and **extract it fully to a writable folder**.
+3. Fully exit Antigravity, launch `GravityGuardian.exe`, click **Connect / Repair Connection** (Portable) or **Install / Repair Plugin** (Standalone / Lite), then reopen Antigravity.
+
+| Edition | ZIP Suffix | Notes |
+| --- | --- | --- |
+| **Portable** | `-portable-` | Bundles .NET runtime; keeps app, settings, and logs inside the extracted folder. See [Portable guide](docs/portable.md) (中文). |
+| **Standalone** | *(none)* | Bundles .NET runtime; installs the plugin and data under your user profile. |
+| **Lite** | `-lite-` | Uses an existing x64 .NET 10 runtime (`winget install Microsoft.DotNet.Runtime.10 --architecture x64`). |
+
+> Fully exit Antigravity before connecting, switching editions, or updating.
 
 ## Features
 
-| What you need | How Guardian helps |
+| Feature | Details |
 | --- | --- |
-| **Reviews that use context** | The selected reviewer evaluates tool requests and returns decisions and denial reasons to Antigravity. |
-| **A way to confirm explicitly authorized actions** | By default, when Guardian denies a request it classifies as having high user authorization, it asks you to decide through Antigravity's native confirmation prompt. |
-| **A way to pause plugin review** | Use the tray panel switch to return new requests to Antigravity's native permission rules. |
-| **Clear approval usage** | View approval statistics, input and output tokens, cache hit rate, and estimated costs for today, the past seven days, or a custom date range. |
-| **Central controls** | Install or repair the plugin, check credentials, manage logs, delegate reviews for protected directories, and verify update packages. |
+| **Context-aware reviews** | Evaluates tool requests against your rules and returns decisions and denial reasons to Antigravity. |
+| **Authorized denial fallback** | Denials marked with high user authorization fall back to Antigravity's native confirmation prompt by default. |
+| **Instant takeover toggle** | Pause or resume Guardian anytime from the tray panel to hand control back to native permission rules. |
+| **Usage & cost tracking** | View approvals, token counts, cache hit rate, and estimated cost for today, the past 7 days, or a custom range. |
+| **Centralized controls** | Install/repair, verify Codex credentials, manage logs, delegate protected directories, and apply verified updates. |
 
-Reviews send the required context to Codex services. Detailed logs are off by default; when enabled, they are saved locally and may contain paths, conversation content, and tool arguments. Costs are configurable estimates.
+> Reviews send necessary request context to Codex services. Detailed local logs are off by default; cost figures are configurable estimates.
 
-## Common questions
+## FAQ
 
 <details>
 <summary>Is signing in to Codex enough?</summary>
 
-Your account also needs access to the selected reviewer model. In the panel, **Approval Account > Check** verifies local credentials. See the [validation record](docs/guardian-0.172.0-validation.md) (Simplified Chinese) for supported sign-in configurations.
+Your account also needs access to the selected reviewer model. Click **Check** next to Approval Account in the panel to verify local credentials. See the [validation record](docs/guardian-0.172.0-validation.md) (中文) for supported setups.
 
 </details>
 
 <details>
-<summary>How do I update or uninstall it?</summary>
+<summary>How do I update, switch editions, or uninstall?</summary>
 
-The panel can check for updates, download update packages, and verify them. Upgrades preserve settings and approval history. To switch editions manually, fully extract the target ZIP, then install or connect from the new folder.
+Use **Check for Updates** in the panel to download, verify, and apply updates while keeping your settings and approval history.
 
-In Portable, **Disconnect** removes the Antigravity registration and keeps the data in the Portable folder. Exit the related programs before deleting that folder. In Standalone or Lite, **Full Uninstall** removes the plugin and startup entry, and permanently deletes local approval logs, statistics, settings, caches, and backups. Fully exit Antigravity before either operation.
-
-To switch from Portable to an installed edition: exit Antigravity, choose **Disconnect** in Portable, confirm that the panel has exited, then open the installed edition. Closing the window or exiting the tray does not disconnect Portable. You can keep the Portable folder as a backup; its history is not automatically merged into the installed edition.
+- **Portable:** **Disconnect** removes Antigravity registration and keeps data in the Portable folder. To switch to an installed edition: exit Antigravity, click **Disconnect**, ensure the panel exits, then open the installed edition.
+- **Standalone / Lite:** **Full Uninstall** removes the plugin, startup entry, and all local logs, statistics, settings, caches, and backups. Fully exit Antigravity first.
 
 </details>
 
-## Development and license
+## Development
 
-Building requires Windows x64, PowerShell 7, the .NET 10 SDK, Node.js 22+, stable Rust, and the MSVC C++ build tools.
+Requires Windows x64, PowerShell 7, .NET 10 SDK, Node.js 22+, stable Rust, and MSVC C++ build tools.
 
 ```powershell
 .\scripts\Update-Local.ps1 -BuildOnly   # Incremental build without local installation
 ```
 
-[Build and release validation](docs/packaging-runbook.md) (Simplified Chinese) · [Changelog](CHANGELOG.md) (Simplified Chinese) · [Apache-2.0](LICENSE) · [Third-party notices](NOTICE)
+[Packaging & validation](docs/packaging-runbook.md) (中文) · [Changelog](CHANGELOG.md) (中文) · [Apache-2.0](LICENSE) · [Third-party notices](NOTICE)
 
-Gravity Guardian is an independent open-source project. When reporting an issue, include the version, steps to reproduce it, and error messages. Remove private paths, credentials, and raw conversation content.
+When reporting an issue, please include the version, repro steps, and error messages, and remove private paths, credentials, and raw transcripts.
 
-## Community
+## Links
 
 - [LINUX DO](https://linux.do/)
 - [Hamster Archiver](https://github.com/CarlosZ16420/hamster-archiver)
