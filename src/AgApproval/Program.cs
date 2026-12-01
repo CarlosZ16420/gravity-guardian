@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace AgApproval;
@@ -39,8 +40,37 @@ public static class Program
                 Console.WriteLine(Json.Encode(LogCompactor.Compact(dataDir)));
                 return 0;
             }
+            if (command is "set-model" or "add-model" or "remove-model")
+            {
+                config=Path.GetFullPath(config);
+                await using var configLock=await LockReviewerConfigAsync(config);
+                var doc=JsonNode.Parse(File.ReadAllText(config))?.AsObject()??throw new InvalidDataException("Invalid configuration");
+                UpdateReviewerDocument(doc,command,Option(args,"--model")??Option(args,"--id"),Option(args,"--effort"),Option(args,"--name"));
+                var candidate=System.Text.Json.JsonSerializer.Deserialize<Settings>(doc,Json.Options)??throw new InvalidDataException("Invalid configuration");
+                // Resolve portable paths and validate the entire candidate before replacing the file.
+                StorageLayout.FromConfig(config)?.Resolve(candidate);
+                candidate.Validate(config);
+                var temp=config+"."+Guid.NewGuid().ToString("N")+".tmp";
+                try
+                {
+                    File.WriteAllText(temp,doc.ToJsonString(new System.Text.Json.JsonSerializerOptions{WriteIndented=true}),new UTF8Encoding(false));
+                    File.Move(temp,config,overwrite:true);
+                }
+                finally { File.Delete(temp); }
+                bool liveUpdated=false;
+                try
+                {
+                    var reply=await RequestAsync(candidate,new{operation="set_model"},TimeSpan.FromSeconds(2));
+                    liveUpdated=JsonNode.Parse(reply)?["ok"]?.GetValue<bool>()==true;
+                }
+                catch(Exception e)when(e is IOException or TimeoutException or OperationCanceledException){ }
+                Console.WriteLine(Json.Encode(new{ok=true,persisted=true,liveUpdated,model=candidate.Model,effort=candidate.Effort,
+                    presetModels=Settings.PresetModels,customModels=candidate.CustomModels}));
+                return 0;
+            }
             if (command == "set-logging")
             {
+                await using var configLock=await LockReviewerConfigAsync(Path.GetFullPath(config));
                 var enabledRaw = Option(args, "--enabled") ?? throw new InvalidDataException("Missing --enabled <true|false>");
                 bool enabled = enabledRaw.ToLowerInvariant() switch
                 {
@@ -66,8 +96,48 @@ public static class Program
                 Console.WriteLine(Json.Encode(new { ok = true, persisted = true, liveUpdated, detailedLogs = s.DetailedLogsActive }));
                 return 0;
             }
+            if (command == "set-destructive-fuse")
+            {
+                config = Path.GetFullPath(config);
+                await using var configLock = await LockReviewerConfigAsync(config);
+                var enabledRaw = Option(args, "--enabled") ?? throw new InvalidDataException("Missing --enabled <true|false>");
+                bool enabled = enabledRaw.ToLowerInvariant() switch
+                {
+                    "true" or "1" or "yes" => true,
+                    "false" or "0" or "no" => false,
+                    _ => throw new InvalidDataException("Invalid --enabled value")
+                };
+                var doc = JsonNode.Parse(File.ReadAllText(config))?.AsObject() ?? throw new InvalidDataException("Invalid configuration");
+                doc["enableDestructiveCommandFuse"] = enabled;
+                var tmp = config + ".fuse.tmp";
+                try
+                {
+                    File.WriteAllText(tmp, doc.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+                    File.Move(tmp, config, overwrite: true);
+                }
+                finally { File.Delete(tmp); }
+                var s = Settings.Load(config);
+                bool serviceRunning = IsHostRunning(s);
+                bool liveUpdated = false;
+                string? liveError = null;
+                try
+                {
+                    var reply = await RequestAsync(s, new { operation = "set_destructive_fuse", enabled }, TimeSpan.FromSeconds(2));
+                    serviceRunning = true;
+                    liveUpdated = JsonNode.Parse(reply)?["ok"] is JsonValue ok && ok.TryGetValue<bool>(out var accepted) && accepted;
+                    if (!liveUpdated) liveError = "Service did not acknowledge the setting";
+                }
+                catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or JsonException)
+                {
+                    serviceRunning |= IsHostRunning(s);
+                    if (serviceRunning) liveError = e.GetType().Name;
+                }
+                Console.WriteLine(Json.Encode(new { ok = true, persisted = true, serviceRunning, liveUpdated, liveError, enableDestructiveCommandFuse = s.EnableDestructiveCommandFuse }));
+                return 0;
+            }
             if (command == "set-protected-delegation")
             {
+                await using var configLock=await LockReviewerConfigAsync(Path.GetFullPath(config));
                 var enabledRaw = Option(args, "--enabled") ?? throw new InvalidDataException("Missing --enabled <true|false>");
                 bool enabled = enabledRaw.ToLowerInvariant() switch
                 {
@@ -216,7 +286,7 @@ public static class Program
                 await Audit.AppendAsync(settings, completedEvent, ct.Token);
                 Console.WriteLine("{}"); return 0;
             }
-            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-logging|set-protected-delegation|compact-logs|takeover> --config <absolute-file>");
+            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-model --model <id> --effort <level>|add-model --id <id> [--name <name>]|remove-model --id <id>|set-logging|set-protected-delegation|set-destructive-fuse|compact-logs|takeover> --config <absolute-file>");
             return 2;
         }
         catch (Exception e)
@@ -244,6 +314,19 @@ public static class Program
             if (command is "session" or "post" or "chat") { Console.WriteLine("{}"); Console.Error.WriteLine(e.GetType().Name); return 0; }
             Console.Error.WriteLine(e.GetType().Name + ": " + e.Message); return 1;
         }
+    }
+
+    // The host owns this exclusive lock throughout its lifetime, even when IPC is unavailable.
+    private static bool IsHostRunning(Settings settings)
+    {
+        try
+        {
+            using var probe = new FileStream(Path.Combine(settings.DataDirectory, settings.PipeName + ".lock"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return false;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
     }
 
     public static async Task<string> RequestAsync(Settings settings, object request, TimeSpan timeout)
@@ -292,7 +375,7 @@ public static class Program
         try {
             var running=JsonNode.Parse(await RequestAsync(settings,new{operation="status"},TimeSpan.FromSeconds(1)))!;
             if(Json.Text(running,"version")!=typeof(Program).Assembly.GetName().Version!.ToString(3)||Json.Text(running,"adapterInstructionHash")!=ReviewAdapter.Hash||
-                Json.Text(running,"reviewerBackend")!="NativeGuardian"||Json.Text(running,"nativeBridgePolicyHash")!=Json.Hash(GuardianFacts.BridgePolicy))
+                Json.Text(running,"reviewerBackend")!="NativeGuardian"||Json.Text(running,"guardianProtocol")!=GuardianFacts.Protocol||Json.Text(running,"nativeBridgePolicyHash")!=Json.Hash(GuardianFacts.BridgePolicy))
                 throw new InvalidDataException("Running approval service differs from the installed package; fully exit Antigravity and restart");
             if (settings.PortableRoot != null && !string.Equals(Json.Text(running, "portableRoot"), settings.PortableRoot, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Running approval service belongs to another portable directory");
@@ -387,7 +470,9 @@ public static class Program
                     "status" => Capabilities(settings,policyHash),
                     "stop" => new { status = "stopping" },
                     "set_logging" => SetLoggingLive(settings, message),
+                    "set_model" => SetReviewerLive(settings,configPath),
                     "set_protected_delegation" => SetProtectedDelegationLive(settings, message, configPath),
+                    "set_destructive_fuse" => SetDestructiveFuseLive(settings, message),
                     "stats" => UsageStats.Compute(settings.DataDirectory, ResolvePricingPathFromMessage(Json.Text(message, "pricingPath"))),
                     "review" => await gate.ReviewAsync(message?["payload"] ?? throw new InvalidDataException("Missing payload"), deadline.Token),
                     _ => throw new InvalidDataException("Unknown IPC operation")
@@ -404,6 +489,44 @@ public static class Program
     {
         int i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
     }
+    private static async Task<FileStream> LockReviewerConfigAsync(string config)
+    {
+        for(int attempt=0;;attempt++)
+        {
+            try { return new FileStream(config+".reviewer.lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None); }
+            catch(IOException)when(attempt<100){await Task.Delay(25);}
+        }
+    }
+    internal static void UpdateReviewerDocument(JsonObject doc,string command,string? id,string? effort=null,string? name=null)
+    {
+        var candidate=System.Text.Json.JsonSerializer.Deserialize<Settings>(doc,Json.Options)??throw new InvalidDataException("Invalid configuration");
+        candidate.ValidateReviewerSettings();
+        var trimmedId=id?.Trim();
+        var trimmedName=string.IsNullOrWhiteSpace(name)?null:name.Trim();
+        if(command=="set-model")candidate.SetReviewerSelection(new(trimmedId??"",effort?.Trim()??""));
+        else if(command=="add-model")
+        {
+            candidate.CustomModels.Add(new(trimmedId??"",trimmedName));
+        }
+        else if(command=="remove-model")
+        {
+            if(candidate.CustomModels.RemoveAll(m=>m.Id==trimmedId)==0)throw new InvalidDataException("Custom model not found (built-in models cannot be removed)");
+            if(candidate.Model==trimmedId)candidate.SetReviewerSelection(Settings.DefaultReviewerSelection);
+        }
+        else throw new InvalidDataException("Unknown reviewer command");
+        candidate.ValidateReviewerSettings();
+        doc["model"]=candidate.Model;doc["effort"]=candidate.Effort;doc["reviewerSettingsVersion"]=1;
+        doc["customModels"]=System.Text.Json.JsonSerializer.SerializeToNode(candidate.CustomModels,Json.Options);
+    }
+    private static object SetReviewerLive(Settings settings,string? configPath)
+    {
+        if(configPath==null)throw new InvalidDataException("Missing service config path");
+        var candidate=Settings.Load(configPath);
+        settings.CustomModels=candidate.CustomModels;
+        settings.SetReviewerSelection(candidate.Selection);
+        settings.ReviewerSettingsVersion=1;
+        return new{ok=true,model=candidate.Model,effort=candidate.Effort};
+    }
     private static LocalDateRange? StatsDateRange(string[] args)
     {
         const string format = "yyyy-MM-dd";
@@ -419,6 +542,13 @@ public static class Program
             throw new InvalidDataException("Missing enabled flag");
         settings.EnableDetailedLogs = enabled;
         return new { ok = true, detailedLogs = settings.DetailedLogsActive };
+    }
+    private static object SetDestructiveFuseLive(Settings settings, JsonNode? message)
+    {
+        if (message?["enabled"] is not JsonValue val || !val.TryGetValue<bool>(out var enabled))
+            throw new InvalidDataException("Missing enabled flag");
+        settings.EnableDestructiveCommandFuse = enabled;
+        return new { ok = true, enableDestructiveCommandFuse = settings.EnableDestructiveCommandFuse };
     }
     private static object SetProtectedDelegationLive(Settings settings, JsonNode? message, string? configPath)
     {
@@ -468,18 +598,24 @@ public static class Program
     }
     private static string? ToolIdentity(JsonNode? payload)=>payload?["toolCall"] is JsonObject call?
         Json.Hash(ReviewAdapter.Canonical(NativeTranscript.NormalizeToolCall(call))):null;
-    private static object Capabilities(Settings settings,string policyHash)=>new{status="running",version=typeof(Program).Assembly.GetName().Version!.ToString(3),nativeRouting=settings.EnableNativeRouting,
+    private static object Capabilities(Settings settings,string policyHash)
+    {
+        var selection=settings.Selection;
+        return new{status="running",version=typeof(Program).Assembly.GetName().Version!.ToString(3),nativeRouting=settings.EnableNativeRouting,
         storageMode=settings.PortableRoot==null?"installed":"portable",portableRoot=settings.PortableRoot,
         ruleVersion=ReviewRoute.Version,inputVersion=ReviewAdapter.InputVersion,adapterVersion=ReviewAdapter.Version,adapterInstructionHash=ReviewAdapter.Hash,transportVersion=ReviewAdapter.TransportVersion,
         policyHash,
         guardVersion=DenialGuard.Version,guardScope="bound_request",guardStateDirectory=Path.Combine(settings.DataDirectory,"denial-guard"),guardState=DenialGuard.Diagnostics(settings),
-        nativeTurnIdAvailable=false,nativeInterruptionAvailable=false,runtimeEffectiveScopeComplete=false,model=settings.Model,effort=settings.Effort,
+        nativeTurnIdAvailable=false,nativeInterruptionAvailable=false,runtimeEffectiveScopeComplete=false,model=selection.Model,effort=selection.Effort,
+        presetModels=Settings.PresetModels,customModels=settings.CustomModels,
         reviewerBackend="NativeGuardian",nativeState=settings.EnableNativeState,escalateAuthorizedDenials=settings.EscalateAuthorizedDenials,
         delegateProtectedPaths=settings.DelegateProtectedPaths,
+        enableDestructiveCommandFuse=settings.EnableDestructiveCommandFuse,
         activeProtectedGrants=ProtectedPathDelegation.ReadOwnedGrants(settings.DataDirectory).OrderBy(x=>x,StringComparer.Ordinal).ToArray(),
         guardianProtocol=GuardianFacts.Protocol,
         nativeBridgePolicyHash=Json.Hash(GuardianFacts.BridgePolicy),
         inferenceDispatchCap=(int?)null,maxAttempts=GuardianFacts.MaxReviewAttempts,
         detailedLogs=settings.DetailedLogsActive,maxLogSegmentBytes=settings.MaxLogSegmentBytes,
         adapter="native-guardian",pid=Environment.ProcessId};
+    }
 }

@@ -140,6 +140,8 @@ async Task Test(string name, Func<Task> body)
     await body(); passed++; Console.WriteLine("PASS " + name);
 }
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
+await ReviewerSettingsTests.RunAsync(Test);
+await DestructiveCommandGuardTests.RunAsync(settings, scratch, Payload, Test);
 if(args.Contains("--test-native-only")){await NativeGuardianTests.RunAsync(settings,policy,Test);Console.WriteLine($"{passed} native tests passed.");return 0;}
 if(args.Contains("--test-audit-only")){await AuditRegressionTests.RunAsync(scratch,settings,await ReviewContext.BuildAsync(Payload(),settings,default),Test);Console.WriteLine($"{passed} audit tests passed.");return 0;}
 

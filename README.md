@@ -14,7 +14,7 @@ Built-in Codex Native Guardian reviews requests, explains decisions, and tracks 
 
 **[Download for Windows](https://github.com/CarlosZ16420/gravity-guardian/releases/latest)** · [Simplified Chinese](README.zh-CN.md) · [Report an issue](https://github.com/CarlosZ16420/gravity-guardian/issues)
 
-[Quick start](#quick-start) · [Features](#features) · [Common questions](#common-questions) · [Development and license](#development-and-license)
+[Latest source changes](#latest-source-changes) · [Quick start](#quick-start) · [Features](#features) · [Common questions](#common-questions) · [Development and license](#development-and-license)
 
 </div>
 
@@ -23,6 +23,12 @@ Guardian reviews Antigravity tool requests using your instructions and project r
 > This guide describes the **0.6.8 source**. Available downloads are listed in [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest); follow the matching release instructions for older versions.
 
 The panel UI is currently in Simplified Chinese. Button and menu names below are English translations of the labels shown in the app. [View the approval overview screenshot](assets/readme/panel-showcase.zh-CN.png) (Simplified Chinese UI; sample statistics and status).
+
+## Latest source changes
+
+- **Reviewer preferences.** New configurations use Codex Reviewer (`codex-auto-review`) with `low` reasoning effort. In **Preferences**, choose Codex Reviewer, ChatGPT 6.0 Luna, or a custom model, and set the effort to `low`, `medium`, `high`, `xhigh`, or `max`. The next review uses the new selection. Upgrades preserve saved settings. Removing the selected custom model restores Codex Reviewer / low.
+- **Recursive deletion protection.** A local safeguard enabled by default blocks recognized high-risk recursive deletion requests before model review, including requests targeting a drive or share root. The switch is in **Preferences**.
+- **Update progress.** The panel shows the current update step and keeps the outcome available after it restarts, including failures and rollbacks.
 
 ## Quick start
 
@@ -46,7 +52,7 @@ Verify the ZIP against `checksums.sha256` on the same release page. If Lite need
 
 | What you need | How Guardian helps |
 | --- | --- |
-| **Reviews that use context** | `codex-auto-review` evaluates tool requests and returns decisions and denial reasons to Antigravity. |
+| **Reviews that use context** | The selected reviewer evaluates tool requests and returns decisions and denial reasons to Antigravity. |
 | **A way to confirm explicitly authorized actions** | By default, when Guardian denies a request it classifies as having high user authorization, it asks you to decide through Antigravity's native confirmation prompt. |
 | **A way to pause plugin review** | Use the tray panel switch to return new requests to Antigravity's native permission rules. |
 | **Clear approval usage** | View approval statistics, input and output tokens, cache hit rate, and estimated costs for today, the past seven days, or a custom date range. |
@@ -59,7 +65,7 @@ Reviews send the required context to Codex services. Detailed logs are off by de
 <details>
 <summary>Is signing in to Codex enough?</summary>
 
-Your account must also have access to `codex-auto-review`. In the panel, use **Approval Account > Check** to check local credentials; finding credentials does not guarantee access to the model. See the [validation record](docs/guardian-0.172.0-validation.md) (Simplified Chinese) for supported sign-in configurations.
+Your account also needs access to the selected reviewer model. In the panel, **Approval Account > Check** verifies local credentials. See the [validation record](docs/guardian-0.172.0-validation.md) (Simplified Chinese) for supported sign-in configurations.
 
 </details>
 

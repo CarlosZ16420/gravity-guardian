@@ -138,7 +138,7 @@ if ((Invoke-SourceGit rev-parse HEAD) -cne $origin.commit) { throw 'Unexpected G
 $patchPaths = @(
     'codex-rs/core/Cargo.toml','codex-rs/core/src/client.rs','codex-rs/core/src/codex_thread.rs',
     'codex-rs/core/src/guardian/input_budget.rs','codex-rs/core/src/guardian/mod.rs',
-    'codex-rs/core/src/guardian/request_budget.rs','codex-rs/core/src/guardian/review.rs','codex-rs/core/src/session/turn.rs',
+    'codex-rs/core/src/guardian/request_budget.rs','codex-rs/core/src/guardian/review.rs','codex-rs/core/src/guardian/reviewer_config.rs','codex-rs/core/src/session/turn.rs',
     'codex-rs/guardian-context/src/allocation.rs','codex-rs/guardian-context/src/authorization.rs',
     'codex-rs/guardian-context/src/preparation/elastic.rs','codex-rs/guardian-context/src/preparation/transcript.rs'
 )

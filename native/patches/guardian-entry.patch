@@ -125,7 +125,7 @@ index 9fa408a..6b68a76 100644
          let mut auth_recovery = auth_manager
              .as_ref()
 diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
-index 4b8e0b3..a2f9cd6 100644
+index 4b8e0b3..6fd1fae 100644
 --- a/codex-rs/core/src/codex_thread.rs
 +++ b/codex-rs/core/src/codex_thread.rs
 @@ -290,6 +290,13 @@ pub(crate) async fn resolve_client_inputs(
@@ -133,10 +133,10 @@ index 4b8e0b3..a2f9cd6 100644
  /// (formerly called a conversation) in Codex.
  impl CodexThread {
 +    /// Source-verified external history and a proposed action, without executing that action.
-+    pub async fn assess_external_guardian(&self, delta: serde_json::Value, action: serde_json::Value, host_facts: serde_json::Value, authorization: serde_json::Value, timeout_ms: u64, cancellation: tokio_util::sync::CancellationToken) -> anyhow::Result<serde_json::Value> {
++    pub async fn assess_external_guardian(&self, delta: serde_json::Value, action: serde_json::Value, host_facts: serde_json::Value, authorization: serde_json::Value, model: String, effort: codex_protocol::openai_models::ReasoningEffort, timeout_ms: u64, cancellation: tokio_util::sync::CancellationToken) -> anyhow::Result<serde_json::Value> {
 +        let items: Vec<ResponseItem> = serde_json::from_value(delta)?;
 +        let action: ResponseItem = serde_json::from_value(action)?;
-+        crate::guardian::assess_external_guardian(Arc::clone(&self.session), items, action, host_facts, authorization, timeout_ms, cancellation).await
++        crate::guardian::assess_external_guardian(Arc::clone(&self.session), items, action, host_facts, authorization, model, effort, timeout_ms, cancellation).await
 +    }
 +
      pub(crate) fn new(
@@ -321,7 +321,7 @@ index 877b5e8..3e7db5a 100644
      let maximum = effective_input_token_limit(model, step.turn.config.model_context_window)
          .saturating_sub(INPUT_TOKEN_MARGIN);
 diff --git a/codex-rs/core/src/guardian/review.rs b/codex-rs/core/src/guardian/review.rs
-index 2d13552..bc8a2af 100644
+index 2d13552..402e641 100644
 --- a/codex-rs/core/src/guardian/review.rs
 +++ b/codex-rs/core/src/guardian/review.rs
 @@ -13,12 +13,10 @@ use codex_features::Feature;
@@ -337,7 +337,52 @@ index 2d13552..bc8a2af 100644
  use codex_guardian_reviewer::run_with_retry;
  use codex_prompts::ResolvedModelMessages;
  use codex_protocol::openai_models::GuardianScope;
-@@ -152,6 +150,24 @@ pub(super) async fn guardian_review_session_config(
+@@ -113,13 +111,14 @@ pub(super) struct GuardianReviewSessionConfig {
+ fn select_synchronous_reviewer(
+     session: &Session,
+     context: &GuardianReviewContext,
++    explicit: Option<(String, codex_protocol::openai_models::ReasoningEffort)>,
+ ) -> Option<(
+     Arc<GuardianReviewSessionManager>,
+     impl Future<Output = anyhow::Result<GuardianReviewSessionConfig>>,
+ )> {
+     Some((
+         session.guardian_review_session()?,
+-        guardian_review_session_config(session, context, ReviewRetrieval::ConversationHistory),
++        guardian_review_session_config_with_selection(session, context, ReviewRetrieval::ConversationHistory, explicit),
+     ))
+ }
+ 
+@@ -127,6 +126,15 @@ pub(super) async fn guardian_review_session_config(
+     session: &Session,
+     context: &GuardianReviewContext,
+     retrieval: ReviewRetrieval,
++) -> anyhow::Result<GuardianReviewSessionConfig> {
++    guardian_review_session_config_with_selection(session, context, retrieval, None).await
++}
++
++async fn guardian_review_session_config_with_selection(
++    session: &Session,
++    context: &GuardianReviewContext,
++    retrieval: ReviewRetrieval,
++    explicit: Option<(String, codex_protocol::openai_models::ReasoningEffort)>,
+ ) -> anyhow::Result<GuardianReviewSessionConfig> {
+     let turn = context.turn();
+     let network_proxy = session.services.network_proxy.load_full();
+@@ -134,8 +142,10 @@ pub(super) async fn guardian_review_session_config(
+         Some(network_proxy) => Some(network_proxy.proxy().current_cfg().await?),
+         None => None,
+     };
+-    let (review_model, guardian_model_info) =
+-        super::reviewer_config::resolve_review_model(session, context).await;
++    let (review_model, guardian_model_info) = match explicit {
++        Some((model, effort)) => super::reviewer_config::resolve_external_review_model(session, context, model, effort).await,
++        None => super::reviewer_config::resolve_review_model(session, context).await,
++    };
+     let reviewer_config = session
+         .services
+         .thread_extension_data
+@@ -152,6 +162,24 @@ pub(super) async fn guardian_review_session_config(
          model_messages,
          retrieval,
      )?;
@@ -362,7 +407,33 @@ index 2d13552..bc8a2af 100644
      if context.model_info.computer_use_review_required() {
          spawn_config
              .features
-@@ -311,6 +327,119 @@ async fn run_guardian_review_session_before_deadline(
+@@ -222,7 +250,7 @@ impl ReviewInput {
+         cancellation: &CancellationToken,
+     ) -> Result<GuardianAssessment, GuardianReviewError> {
+         let (pool, config) =
+-            select_synchronous_reviewer(&self.session, &self.context).ok_or_else(|| {
++            select_synchronous_reviewer(&self.session, &self.context, None).ok_or_else(|| {
+                 GuardianReviewError::session(anyhow::anyhow!("Guardian reviewer is unavailable"))
+             })?;
+         let config = config.await.map_err(GuardianReviewError::prompt_build)?;
+@@ -266,7 +294,15 @@ async fn run_guardian_review_session_before_deadline(
+     reasons: ApprovalRequestReasons,
+     options: ReviewAttemptOptions,
+ ) -> (GuardianReviewOutcome, GuardianReviewAnalyticsResult) {
+-    let Some((pool, config)) = select_synchronous_reviewer(&session, &context) else {
++    run_guardian_review_with_selection(session, context, request, category, reasons, options, None).await
++}
++
++async fn run_guardian_review_with_selection(
++    session: Arc<Session>, context: GuardianReviewContext, request: GuardianApprovalRequest,
++    category: GuardianScope, reasons: ApprovalRequestReasons, options: ReviewAttemptOptions,
++    explicit: Option<(String, codex_protocol::openai_models::ReasoningEffort)>,
++) -> (GuardianReviewOutcome, GuardianReviewAnalyticsResult) {
++    let Some((pool, config)) = select_synchronous_reviewer(&session, &context, explicit) else {
+         return (
+             GuardianReviewOutcome::Error(GuardianReviewError::prompt_build(anyhow::anyhow!(
+                 "Guardian extension is not installed for this thread"
+@@ -311,6 +347,122 @@ async fn run_guardian_review_session_before_deadline(
      (session_outcome.into(), session_analytics_result)
  }
  
@@ -373,6 +444,8 @@ index 2d13552..bc8a2af 100644
 +    action: codex_protocol::models::ResponseItem,
 +    host_facts: serde_json::Value,
 +    authorization: serde_json::Value,
++    model: String,
++    effort: codex_protocol::openai_models::ReasoningEffort,
 +    timeout_ms: u64,
 +    cancellation: CancellationToken,
 +) -> anyhow::Result<serde_json::Value> {
@@ -391,10 +464,11 @@ index 2d13552..bc8a2af 100644
 +    let (outcome, analytics, _) = run_with_retry(
 +        GuardianReviewSessionLimits { max_attempts: codex_guardian_reviewer::MAX_REVIEW_ATTEMPTS, deadline },
 +        Some(&cancellation), None, |deadline| {
-+            let attempt = run_guardian_review_session_before_deadline(
++            let attempt = run_guardian_review_with_selection(
 +                Arc::clone(&session), context.clone(), request.clone(), request.guardian_scope(),
 +                ApprovalRequestReasons::default(),
 +                ReviewAttemptOptions { authorization: None, external_cancel: Some(cancellation.clone()), deadline },
++                Some((model.clone(), effort.clone())),
 +            );
 +            async move {
 +                let (outcome, analytics) = attempt.await;
@@ -482,6 +556,36 @@ index 2d13552..bc8a2af 100644
  #[cfg(test)]
  pub(super) async fn run_guardian_review_session_with_retry(
      session: Arc<Session>,
+diff --git a/codex-rs/core/src/guardian/reviewer_config.rs b/codex-rs/core/src/guardian/reviewer_config.rs
+index 9e387a6..51054d4 100644
+--- a/codex-rs/core/src/guardian/reviewer_config.rs
++++ b/codex-rs/core/src/guardian/reviewer_config.rs
+@@ -30,6 +30,25 @@ use crate::context::GuardianConversationHistory;
+ 
+ struct GuardianModelCatalogRefresh(Shared<BoxFuture<'static, ()>>);
+ 
++/// External hosts choose a reviewer explicitly; ordinary Codex selection stays unchanged.
++pub(crate) async fn resolve_external_review_model(
++    session: &crate::session::session::Session,
++    context: &super::GuardianReviewContext,
++    explicit_model: String,
++    explicit_effort: ReasoningEffort,
++) -> (codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>) {
++    let turn = context.turn();
++    let info = session.services.models_manager
++        .get_model_info(&explicit_model, &turn.config.to_models_manager_config()).await;
++    let review_model = codex_guardian_reviewer::ReviewModel {
++        model: explicit_model.clone(), reasoning_effort: Some(explicit_effort),
++        default_review_model_id: "codex-auto-review".to_owned(),
++        catalog_contains_auto_review: explicit_model == "codex-auto-review",
++        model_overridden: true, model_override: Some(explicit_model),
++    };
++    (review_model, Arc::new(info))
++}
++
+ /// Adds the captured model, policy prompt and live network rules before reuse selection.
+ #[allow(clippy::too_many_arguments)]
+ pub fn build_guardian_review_session_config(
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
 index f3b2ec7..73facc2 100644
 --- a/codex-rs/core/src/session/turn.rs

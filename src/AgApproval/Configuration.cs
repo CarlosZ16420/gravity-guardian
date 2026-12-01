@@ -8,10 +8,43 @@ using System.Text.Unicode;
 
 namespace AgApproval;
 
+public sealed record ReviewerSelection(string Model, string Effort);
+public sealed record CustomModelEntry(string Id, string? DisplayName = null);
+
 public sealed class Settings
 {
-    public string Model { get; set; } = "codex-auto-review";
-    public string Effort { get; set; } = "low";
+    public static readonly ReviewerSelection DefaultReviewerSelection = new("codex-auto-review", "low");
+    private ReviewerSelection reviewerSelection = DefaultReviewerSelection;
+    public string Model { get => Selection.Model; set => reviewerSelection = Selection with { Model = value }; }
+    public string Effort { get => Selection.Effort; set => reviewerSelection = Selection with { Effort = value }; }
+    public int? ReviewerSettingsVersion { get; set; }
+    public List<CustomModelEntry> CustomModels { get; set; } = [];
+    public static readonly IReadOnlyList<CustomModelEntry> PresetModels = Array.AsReadOnly(new[] {
+        new CustomModelEntry("gpt-6-luna", "ChatGPT 6.0 Luna"), new CustomModelEntry("codex-auto-review", "Codex Reviewer") });
+    public static readonly IReadOnlyList<string> Efforts = Array.AsReadOnly(new[] { "low", "medium", "high", "xhigh", "max" });
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ReviewerSelection Selection => Volatile.Read(ref reviewerSelection);
+
+    public void SetReviewerSelection(ReviewerSelection selection) => Volatile.Write(ref reviewerSelection, NormalizeSelection(selection));
+    public static bool IsValidModelId(string? id) => id is { Length: > 0 and <= 128 } &&
+        id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':' or '/');
+    public static ReviewerSelection NormalizeSelection(ReviewerSelection selection)
+    {
+        if (!IsValidModelId(selection.Model)) throw new InvalidDataException("Invalid model ID (use 1–128 letters, digits, - _ . : /)");
+        var effort = selection.Effort?.ToLowerInvariant();
+        if (effort == null || !Efforts.Contains(effort)) throw new InvalidDataException("Invalid reasoning effort");
+        return new(selection.Model, effort);
+    }
+    internal void ValidateReviewerSettings()
+    {
+        SetReviewerSelection(Selection);
+        if (CustomModels == null || CustomModels.Count > 256) throw new InvalidDataException("Invalid custom models");
+        var ids = new HashSet<string>(PresetModels.Select(m => m.Id), StringComparer.Ordinal);
+        foreach (var model in CustomModels)
+            if (model == null || !IsValidModelId(model.Id) || !ids.Add(model.Id) ||
+                model.DisplayName is { Length: > 128 } || model.DisplayName?.Any(char.IsControl) == true)
+                throw new InvalidDataException("Invalid or duplicate custom model");
+    }
     public string? Proxy { get; set; }
     public string DataDirectory { get; set; } = "";
     public string PolicyDirectory { get; set; } = "";
@@ -30,6 +63,8 @@ public sealed class Settings
     public bool EscalateAuthorizedDenials { get; set; } = true;
     private volatile bool delegateProtectedPaths = true;
     public bool DelegateProtectedPaths { get => delegateProtectedPaths; set => delegateProtectedPaths = value; }
+    private volatile bool enableDestructiveCommandFuse = true;
+    public bool EnableDestructiveCommandFuse { get => enableDestructiveCommandFuse; set => enableDestructiveCommandFuse = value; }
     public string NativeStateLogPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"Antigravity","logs","main.log");
     public int NativeStateTimeoutMilliseconds { get; set; } = 4000;
     public int MaxNativeHistoryBytes { get; set; } = 8388608;
@@ -64,8 +99,7 @@ public sealed class Settings
     {
         if (PortableRoot != null && !new StorageLayout(PortableRoot).IsConnected(AntigravityConfigDirectory))
             throw new InvalidDataException("Portable application is not connected to Antigravity");
-        if (Model != "codex-auto-review" || Effort != "low")
-            throw new InvalidDataException("This release is validated only for codex-auto-review / low");
+        ValidateReviewerSettings();
         foreach (var p in new[] { DataDirectory, PolicyDirectory, CodexHome, AntigravityConfigDirectory })
             if (!Path.IsPathFullyQualified(p)) throw new InvalidDataException("Configuration paths must be absolute");
         if(string.IsNullOrWhiteSpace(GuardianPath))
@@ -167,5 +201,7 @@ public sealed record GateResponse(string Decision, string Reason, string Status,
         new("deny", "Automatic approval request exceeds the single-call context budget (" + detail + "). This is a payload size limit, not a policy denial or human approval prompt. Do not stop the task or ask the human for approval on this size limit: split this tool call into smaller incremental requests (for example, smaller targeted edit_file blocks, write_file with an initial section followed by Append=true chunks, or shorter commands) and resend.", "review_failed", id, hash){ReasonCode="request_too_large_retry_smaller"};
     public static GateResponse HostProtectedRedirect(string id, string hash, string detail) =>
         new("deny", detail, "redirected", id, hash){ReasonCode="host_protected_redirect"};
+    public static GateResponse DestructiveFuse(string id, string hash, string reasonCode, string reason) =>
+        new("deny", reason, "blocked", id, hash) { ReasonCode = reasonCode };
     public static GateResponse Repeated(string id,string hash,string reason)=>new("deny",reason,"blocked",id,hash){ReasonCode="duplicate_policy_denial"};
 }

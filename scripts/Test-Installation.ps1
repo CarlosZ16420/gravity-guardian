@@ -1,6 +1,19 @@
 ﻿$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Review-Mode.ps1')
 $taskRoot = Split-Path $PSScriptRoot -Parent
+foreach ($case in @(
+    @{ config=@{}; expected='codex-auto-review'; effort='low' },
+    @{ config=@{model='codex-auto-review';effort='low'}; expected='codex-auto-review'; effort='low' },
+    @{ config=@{model='codex-auto-review';effort='low';reviewerSettingsVersion=1}; expected='codex-auto-review'; effort='low' },
+    @{ config=@{model='gpt-6-luna';effort='high';reviewerSettingsVersion=1}; expected='gpt-6-luna'; effort='high' },
+    @{ config=@{model='custom/reviewer:v1';effort='max';customModels=@(@{id='custom/reviewer:v1';displayName='Mine'})}; expected='custom/reviewer:v1'; effort='max' }
+)) {
+    Update-ReviewerSelectionConfig $case.config
+    Update-ReviewerSelectionConfig $case.config
+    if ($case.config.model -cne $case.expected -or $case.config.effort -cne $case.effort -or $case.config.reviewerSettingsVersion -ne 1) { throw 'Reviewer defaults or saved selection changed unexpectedly' }
+    if ($case.expected -eq 'custom/reviewer:v1' -and $case.config.customModels[0].displayName -cne 'Mine') { throw 'Custom models lost during migration' }
+}
+Write-Host 'PASS reviewer config fills missing defaults and preserves saved selections'
 $taskFixture = Join-Path $taskRoot ('.local/install-test/' + [Guid]::NewGuid().ToString('N') + '/Windows 测试 profile')
 $taskGemini = Join-Path $taskFixture '.gemini'
 $taskConfig = Join-Path $taskGemini 'config'
@@ -35,7 +48,7 @@ if ($taskProject.settings.permissionPreset -ne 'AGENT_PERMISSION_PRESET_DEFAULT'
 
 $taskPlugin = Join-Path $taskConfig 'plugins/gravity-guardian'
 $taskReview = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskPlugin 'approval.json') -Raw | ConvertFrom-Json
-if ($taskReview.model -ne 'codex-auto-review' -or !$taskReview.enableNativeRouting -or !(Test-Path -LiteralPath $taskReview.policyDirectory)) { throw 'Installed runtime configuration invalid' }
+if ($taskReview.model -ne 'codex-auto-review' -or $taskReview.effort -ne 'low' -or $taskReview.reviewerSettingsVersion -ne 1 -or @($taskReview.customModels).Count -ne 0 -or !$taskReview.enableNativeRouting -or !(Test-Path -LiteralPath $taskReview.policyDirectory)) { throw 'Installed runtime configuration invalid' }
 if ($taskReview.reviewerBackend -ne 'NativeGuardian' -or !$taskReview.enableNativeState -or !(Test-Path -LiteralPath $taskReview.guardianPath)) { throw 'Native Guardian was not installed as the selected backend' }
 if (![string]::IsNullOrEmpty($taskReview.proxy)) { throw 'Default open-source proxy must be empty' }
 foreach ($expectedAsset in @('pricing.json', 'update-config.json', 'app/GravityGuardian.exe', 'scripts/Apply-Update.ps1')) {
@@ -61,6 +74,20 @@ $taskCustomConfig | ConvertTo-Json -Depth 20 | Set-Utf8NoBom -LiteralPath $taskR
 & (Join-Path $PSScriptRoot 'Doctor.ps1') -DataDirectory $taskData
 $taskRuntime = Join-Path $taskPlugin 'runtime/dotnet.exe'
 $taskAssembly = Join-Path $taskPlugin 'scripts/gravity-guardian.dll'
+$taskInitialStatus = & $taskRuntime $taskAssembly status --config $taskReviewPath | ConvertFrom-Json | Where-Object { $null -ne $_ }
+$taskAdded = & $taskRuntime $taskAssembly add-model --config $taskReviewPath --id 'custom/live:v1' --name 'Live fixture' | ConvertFrom-Json
+$taskSelected = & $taskRuntime $taskAssembly set-model --config $taskReviewPath --model 'custom/live:v1' --effort 'MAX' | ConvertFrom-Json
+$taskLiveStatus = & $taskRuntime $taskAssembly status --config $taskReviewPath | ConvertFrom-Json | Where-Object { $null -ne $_ }
+if (!$taskAdded.liveUpdated -or !$taskSelected.liveUpdated -or $taskLiveStatus.pid -ne $taskInitialStatus.pid -or
+    $taskLiveStatus.model -cne 'custom/live:v1' -or $taskLiveStatus.effort -cne 'max' -or
+    @($taskLiveStatus.presetModels).Count -ne 2 -or @($taskLiveStatus.customModels).Count -ne 1) { throw 'Reviewer CLI did not hot-update the live service' }
+$taskBeforeInvalid = [IO.File]::ReadAllText($taskReviewPath)
+& $taskRuntime $taskAssembly set-model --config $taskReviewPath --model 'bad model' --effort low 2>$null | Out-Null
+if ($LASTEXITCODE -eq 0 -or [IO.File]::ReadAllText($taskReviewPath) -cne $taskBeforeInvalid) { throw 'Invalid selection modified approval.json' }
+$taskRemoved = & $taskRuntime $taskAssembly remove-model --config $taskReviewPath --id 'custom/live:v1' | ConvertFrom-Json
+$taskLiveStatus = & $taskRuntime $taskAssembly status --config $taskReviewPath | ConvertFrom-Json | Where-Object { $null -ne $_ }
+if (!$taskRemoved.liveUpdated -or $taskLiveStatus.model -cne 'codex-auto-review' -or $taskLiveStatus.effort -cne 'low' -or @($taskLiveStatus.customModels).Count -ne 0) { throw 'Deleting selected custom model did not reset the live reviewer' }
+Write-Host 'PASS reviewer CLI adds, selects and removes models through live IPC without restarting; invalid settings leave config intact'
 $taskDetect = & $taskRuntime $taskAssembly detect --config $taskReviewPath --gemini-root $taskGemini | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $taskDetect.nativeAuth.status -ne 'credentials_found' -or $taskDetect.nativeAuth.storeMode -ne 'file') {
     throw 'Native discovery did not read the isolated credential fixture'
@@ -77,6 +104,9 @@ $taskFirstManifest.installedLauncherHash = (Get-FileHash -LiteralPath $taskLegac
 $taskFirstManifest | ConvertTo-Json -Depth 20 | Set-Utf8NoBom -LiteralPath $taskManifestPath
 $taskCustomConfig = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskPlugin 'approval.json') -Raw | ConvertFrom-JsonHashtable
 $taskCustomConfig.futureCompatibleSetting = 'preserved-on-upgrade'
+$taskCustomConfig.model = 'custom/reviewer:v1'
+$taskCustomConfig.effort = 'max'
+$taskCustomConfig.customModels = @(@{id='custom/reviewer:v1';displayName='Custom fixture'})
 $taskCustomConfig.reviewerBackend = 'Cli'
 $taskCustomConfig.codexPath = $(if ($env:AG_TEST_CLI_TRIPWIRE) { $env:AG_TEST_CLI_TRIPWIRE } else { Join-Path $taskFixture 'missing-codex.exe' })
 $taskCustomConfig.enableReviewerSessions = $true
@@ -120,6 +150,8 @@ if ($taskPausedConfig.userSettings.globalPermissionGrants.allow -cnotcontains 'c
 $taskUpgradeManifest = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskData 'installation.json') -Raw | ConvertFrom-Json
 if ((Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskPlugin 'approval.json') -Raw | ConvertFrom-Json).enableNativeRouting) { throw 'ModelOnly fallback did not disable routing' }
 $taskMigrated = Get-Content -Encoding UTF8 -LiteralPath $taskReviewPath -Raw | ConvertFrom-JsonHashtable
+if ($taskMigrated.model -cne 'custom/reviewer:v1' -or $taskMigrated.effort -cne 'max' -or $taskMigrated.customModels[0].displayName -cne 'Custom fixture') { throw 'Repair lost selected reviewer or custom models' }
+Write-Host 'PASS repair preserved selected model, effort and custom models'
 if ($taskMigrated.reviewerBackend -ne 'NativeGuardian' -or !$taskMigrated.enableNativeState -or
     $taskMigrated.ContainsKey('codexPath') -or $taskMigrated.ContainsKey('enableReviewerSessions') -or
     $taskMigrated.codexHome -ne $taskFixtureHome) { throw 'Legacy config migration did not preserve auth or remove CLI settings' }

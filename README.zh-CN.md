@@ -14,7 +14,7 @@ Windows 上的 Antigravity 工具审批助手。<br>
 
 **[下载 Windows 版](https://github.com/CarlosZ16420/gravity-guardian/releases/latest)** · [English](README.md) · [反馈问题](https://github.com/CarlosZ16420/gravity-guardian/issues)
 
-[快速开始](#快速开始) · [功能介绍](#功能介绍) · [常见问题](#常见问题) · [开发与开源](#开发与开源)
+[本次源码更新](#本次源码更新) · [快速开始](#快速开始) · [功能介绍](#功能介绍) · [常见问题](#常见问题) · [开发与开源](#开发与开源)
 
 </div>
 
@@ -23,6 +23,12 @@ Antigravity 发起工具请求，Guardian 结合用户指令与项目规则进�
 [![审批总览：接管开关、用量、缓存命中率和估算费用，数据为演示值](assets/readme/panel-showcase.zh-CN.png)](assets/readme/panel-showcase.zh-CN.png)
 
 > 本文与截图对应 **0.6.8 源码**，截图使用虚构统计与状态。可下载版本以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准；旧版请按对应发行说明安装。
+
+## 本次源码更新
+
+- **审核模型设置。** 新配置默认使用 Codex Reviewer（`codex-auto-review`），思考强度为 `low`。在「偏好设置」中可选择 Codex Reviewer、ChatGPT 6.0 Luna 或自定义模型，并设置 `low`、`medium`、`high`、`xhigh` 或 `max`。切换从下一次审核生效。升级保留已保存的设置，删除当前选中的自定义模型会恢复 Codex Reviewer / low。
+- **递归删除保护。** 默认启用「高危递归删除保险丝」，在模型审核前拦截识别出的高危递归删除请求，例如以盘符根目录或共享根目录为目标的请求。开关位于「偏好设置」。
+- **更新进度。** 面板显示当前更新步骤，重启后仍可查看结果，包括失败原因与回滚状态。
 
 ## 快速开始
 
@@ -51,7 +57,7 @@ Antigravity 发起工具请求，Guardian 结合用户指令与项目规则进�
 
 | 你需要什么 | Guardian 如何帮助你 |
 | --- | --- |
-| **按上下文审核** | 调用 `codex-auto-review` 审核工具请求，向 Antigravity 返回结果与拒绝原因。 |
+| **按上下文审核** | 由选中的模型审核工具请求，向 Antigravity 返回结果与拒绝原因。 |
 | **明确授权后仍被拒绝** | 默认转为 Antigravity 原生人工确认，由你决定是否执行。 |
 | **随时暂停接管** | 托盘面板一键切换，新请求恢复由 Antigravity 原生权限规则处理。 |
 | **看清审批消耗** | 查看今日、近 7 日及自定义日期的审批统计、输入与输出 Token、缓存命中率和估算费用。 |
@@ -64,7 +70,7 @@ Antigravity 发起工具请求，Guardian 结合用户指令与项目规则进�
 <details>
 <summary>有 Codex 登录就一定能用吗？</summary>
 
-还需要账号有权访问 `codex-auto-review`。面板「审批账号 → 检测」可检查本机凭据；检测到凭据不代表模型一定可用。支持的登录配置见[验收记录](docs/guardian-0.172.0-validation.md)。
+账号还需要具备所选审核模型的访问权限。可在面板「审批账号 → 检测」检查本机凭据。支持的登录配置见[验收记录](docs/guardian-0.172.0-validation.md)。
 
 </details>
 

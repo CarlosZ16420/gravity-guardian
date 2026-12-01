@@ -1,6 +1,10 @@
 # Gravity Guardian
 
-Antigravity 提出并执行工具请求，固定版本的 Codex Native Guardian（codex-auto-review / low）负责审核。插件将真实的用户指令、适用项目规则、权限快照和待审动作交给 Guardian，并在放行前再次核对动作和授权。
+Antigravity 提出并执行工具请求，固定版本的 Codex Native Guardian 负责审核，默认使用 Codex Reviewer（`codex-auto-review / low`）。插件将真实的用户指令、适用项目规则、权限快照和待审动作交给 Guardian，并在放行前再次核对动作和授权。
+
+在面板「偏好设置」可即时切换审核模型与思考强度（`low / medium / high / xhigh / max`），通过「管理模型…」添加或删除自定义模型。内置模型为 Luna 和 Codex Reviewer。删除当前选中的自定义模型时，恢复 Codex Reviewer / low。模型沿用本机 Codex 登录，可用性取决于当前账号。切换从下一次审核生效。
+
+命令行也支持 `set-model --model <id> --effort <level>`、`add-model --id <id> [--name <名称>]`、`remove-model --id <id>`，可加 `--config <approval.json 路径>`。设置原子保存并通知运行中的服务。修复和升级保留已保存的模型、思考强度和自定义模型列表。
 
 模型允许返回 `auto_approve`；模型拒绝时保留原始反馈，其中 `user_authorization = high` 的拒绝默认转为 Antigravity 原生人工确认（`force_ask`，可通过 `escalateAuthorizedDenials` 关闭）。额度耗尽、限流、超时和接口故障单独记录。原生审核按固定上游策略在同一截止时间内最多尝试三次；一次尝试可能包含多次推理提交。未知或无效的用量不会改变审批结果。
 

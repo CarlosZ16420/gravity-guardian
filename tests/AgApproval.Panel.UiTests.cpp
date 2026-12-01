@@ -2,6 +2,15 @@
 // checking the network, changing startup settings, or using the user's data.
 #include <windows.h>
 #include <shellapi.h>
+#include <string>
+int testMessageBoxCount = 0;
+std::wstring testMessageBoxText;
+int TestMessageBoxW(HWND, LPCWSTR text, LPCWSTR, UINT) {
+    ++testMessageBoxCount;
+    testMessageBoxText = text;
+    return IDOK;
+}
+#define MessageBoxW TestMessageBoxW
 NOTIFYICONDATAW testTrayData{};
 DWORD testTrayAction = 0;
 BOOL TestShellNotifyIconW(DWORD action, PNOTIFYICONDATAW data) {
@@ -10,10 +19,15 @@ BOOL TestShellNotifyIconW(DWORD action, PNOTIFYICONDATAW data) {
     return TRUE;
 }
 #define Shell_NotifyIconW TestShellNotifyIconW
+UINT testLayoutDpi = 0;
+UINT TestGetDpiForWindow(HWND hwnd) { return testLayoutDpi ? testLayoutDpi : GetDpiForWindow(hwnd); }
+#define GetDpiForWindow TestGetDpiForWindow
 #define wWinMain PanelApplicationEntry
 #include "../src/AgApproval.Panel/main.cpp"
 #undef wWinMain
 #undef Shell_NotifyIconW
+#undef GetDpiForWindow
+#undef MessageBoxW
 
 using namespace panel;
 
@@ -285,6 +299,53 @@ int wmain(int argc, wchar_t** argv) {
     g_app.cfg.autostart = true;
     g_app.cfg.autoUpdate = true;
     SyncControlsToUi();
+    check((GetWindowLongPtrW(g_app.comboModel, GWL_STYLE) & CBS_DROPDOWNLIST) == CBS_DROPDOWNLIST &&
+          SendMessageW(g_app.comboModel, CB_GETCOUNT, 0, 0) == 2 && SendMessageW(g_app.comboEffort, CB_GETCOUNT, 0, 0) == 5,
+          "reviewer dropdowns contain two presets and five effort levels");
+    check(SendMessageW(g_app.comboModel, CB_GETCURSEL, 0, 0) == 1 && SendMessageW(g_app.comboEffort, CB_GETCURSEL, 0, 0) == 0,
+          "reviewer dropdowns select Codex Reviewer and low by default");
+    auto comboText = [](HWND combo, int index) {
+        const auto len = SendMessageW(combo, CB_GETLBTEXTLEN, index, 0);
+        if (len <= 0) return std::wstring{};
+        std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+        SendMessageW(combo, CB_GETLBTEXT, index, reinterpret_cast<LPARAM>(text.data()));
+        text.resize(static_cast<size_t>(len));
+        return text;
+    };
+    check(comboText(g_app.comboModel, 0).find(L"gpt-6-luna") != std::wstring::npos &&
+          comboText(g_app.comboModel, 1).find(L"codex-auto-review") != std::wstring::npos &&
+          comboText(g_app.comboEffort, 0).find(L"low") != std::wstring::npos,
+          "reviewer dropdown strings populate both presets and the low effort label");
+    check(rect(g_app.comboModel).bottom < rect(g_app.lblEffort).top &&
+          rect(g_app.comboEffort).bottom < rect(g_app.chkDetailedLogs).top,
+          "reviewer settings precede logs without overlapping");
+    g_app.preferencesOpen = false;
+    SyncControlsToUi();
+    check(!(GetWindowLongPtrW(g_app.comboModel, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.comboEffort, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.chkDestructiveFuse, GWL_STYLE) & WS_VISIBLE), "collapsed preferences hide reviewer and fuse controls");
+    g_app.preferencesOpen = true;
+    SyncControlsToUi();
+    {
+        auto saved = g_app.state;
+        JsonValue selection;
+        JsonValue::Parse("{\"model\":\"custom/reviewer:v1\",\"effort\":\"max\",\"customModels\":[{\"id\":\"custom/reviewer:v1\",\"displayName\":\"My reviewer\"}]}", selection);
+        ReadReviewerState(selection, g_app.state);
+        SyncControlsToUi();
+        check(SendMessageW(g_app.comboModel, CB_GETCOUNT, 0, 0) == 3 &&
+              SendMessageW(g_app.comboModel, CB_GETCURSEL, 0, 0) == 2 && SendMessageW(g_app.comboEffort, CB_GETCURSEL, 0, 0) == 4,
+              "reviewer snapshot selects custom model and max effort");
+        const auto dialog = CreateDialogParamW(g_app.hInst, MAKEINTRESOURCEW(IDD_MODEL_MANAGER), hwnd, ModelDialogProc, 0);
+        check(dialog && SendDlgItemMessageW(dialog, ID_MODEL_LIST, LB_GETCOUNT, 0, 0) == 3 &&
+              !IsWindowEnabled(GetDlgItem(dialog, ID_MODEL_REMOVE)), "model manager marks presets and prevents deletion");
+        SendDlgItemMessageW(dialog, ID_MODEL_LIST, LB_SETCURSEL, 2, 0);
+        SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(ID_MODEL_LIST, LBN_SELCHANGE), 0);
+        check(IsWindowEnabled(GetDlgItem(dialog, ID_MODEL_REMOVE)), "model manager permits deleting a custom model");
+        check(SaveWindowPreview(dialog, L"model-manager.png"), "model manager renders native dialog preview");
+        DestroyWindow(dialog);
+        g_app.state = saved;
+        SyncControlsToUi();
+    }
     SetWindowTextW(g_app.lblAgPath, L"C:\\Users\\Public\\Antigravity\\Antigravity.exe");
     check(SaveWindowPreview(hwnd, L"panel-expanded.png"), "expanded panel renders offscreen preview");
     g_app.state.updateAvailable = true;
@@ -380,9 +441,81 @@ int wmain(int argc, wchar_t** argv) {
     check(std::wstring(name) == L"v" PANEL_VERSION_WIDE, "settings footer contains only the version number");
     const auto openLogsRect = rect(g_app.btnOpenLogs);
     const auto protectedDelegationRect = rect(g_app.chkProtectedDelegation);
+    const auto destructiveFuseRect = rect(g_app.chkDestructiveFuse);
     const auto autostartRect = rect(g_app.chkAutostart);
-    check(openLogsRect.bottom < protectedDelegationRect.top && protectedDelegationRect.bottom < autostartRect.top,
-          "protected-path delegation checkbox sits cleanly between log actions and autostart");
+    check(openLogsRect.bottom < protectedDelegationRect.top && protectedDelegationRect.bottom < destructiveFuseRect.top &&
+          destructiveFuseRect.bottom < autostartRect.top,
+          "protected-path and destructive-fuse checkboxes fit cleanly between log actions and autostart");
+    check(RuntimeState{}.enableDestructiveCommandFuse, "destructive fuse defaults to enabled");
+    GetWindowTextW(g_app.chkDestructiveFuse, name, static_cast<int>(std::size(name)));
+    check(std::wstring(name) == L"高危递归删除保险丝", "destructive fuse has a concise settings label");
+    {
+        const auto saved = g_app.state;
+        auto deliver = [&](WorkResult result) {
+            SendMessageW(hwnd, WM_APP_WORK_DONE, 0, reinterpret_cast<LPARAM>(new WorkResult(std::move(result))));
+        };
+        auto snapshot = [&]() {
+            WorkResult result;
+            result.kind = WorkKind::RefreshAll;
+            result.ok = true;
+            result.snapshot = g_app.state;
+            return result;
+        };
+        auto reply = [&](const char* json) {
+            CommandResult cr;
+            cr.started = true;
+            cr.stdoutUtf8 = json;
+            WorkResult result;
+            result.kind = WorkKind::ToggleDestructiveFuse;
+            result.targetDestructiveFuse = true;
+            ReadDestructiveFuseResult(cr, result);
+            return result;
+        };
+        auto offline = reply(R"({"ok":true,"persisted":true,"serviceRunning":false,"liveUpdated":false})");
+        auto live = reply(R"({"ok":true,"persisted":true,"serviceRunning":true,"liveUpdated":true})");
+        auto unsynced = reply(R"({"ok":true,"persisted":true,"serviceRunning":true,"liveUpdated":false,"liveError":"timeout"})");
+        check(offline.ok && live.ok && !offline.destructiveFuseSyncFailed && !live.destructiveFuseSyncFailed &&
+              !unsynced.ok && unsynced.destructiveFuseSyncFailed &&
+              unsynced.message == L"配置已保存，但未能实时同步到运行中的服务，请稍后重试或重启服务",
+              "fuse result distinguishes offline persistence from live synchronization failure");
+        check(!reply("{}").ok && !reply("invalid").ok &&
+              !reply(R"({"ok":true,"persisted":true,"liveUpdated":false})").ok,
+              "fuse result rejects malformed or ambiguous CLI success");
+        g_app.state.enableDestructiveCommandFuse = false;
+        auto stale = snapshot();
+        ++g_app.state.destructiveFuseRevision;
+        g_app.busyDestructiveFuse = true;
+        auto inFlight = snapshot();
+        inFlight.snapshot.enableDestructiveCommandFuse = true;
+        deliver(std::move(inFlight));
+        check(!g_app.state.enableDestructiveCommandFuse && !IsWindowEnabled(g_app.chkDestructiveFuse),
+              "refresh during fuse mutation preserves the current state and disables repeat clicks");
+        const auto revision = g_app.state.destructiveFuseRevision;
+        g_app.busyAction = true;
+        deliver(std::move(offline));
+        check(g_app.state.enableDestructiveCommandFuse && g_app.state.destructiveFuseRevision == revision + 1 &&
+              !g_app.busyAction && !g_app.busyDestructiveFuse,
+              "offline fuse save updates the checkbox and advances its revision");
+        deliver(std::move(stale));
+        check(g_app.state.enableDestructiveCommandFuse && g_app.state.destructiveFuseRevision == revision + 1,
+              "old refresh snapshot cannot overwrite a completed fuse toggle");
+        auto fresh = snapshot();
+        fresh.snapshot.enableDestructiveCommandFuse = false;
+        deliver(std::move(fresh));
+        check(!g_app.state.enableDestructiveCommandFuse, "current revision accepts actual service fuse state");
+
+        const auto messages = testMessageBoxCount;
+        g_app.busyRefresh = true; // Keep this test entirely local; queue the required refresh.
+        deliver(std::move(unsynced));
+        check(!g_app.state.enableDestructiveCommandFuse && testMessageBoxCount == messages + 1 &&
+              testMessageBoxText.find(L"配置已保存，但未能实时同步") != std::wstring::npos && g_app.destructiveFuseRefreshPending,
+              "live fuse sync failure warns, keeps actual state and queues a refresh");
+        check(!TakeDestructiveFuseRefresh(), "fuse refresh waits for the active refresh to finish");
+        g_app.busyRefresh = false;
+        check(TakeDestructiveFuseRefresh() && !TakeDestructiveFuseRefresh(), "fuse failure refresh is consumed exactly once");
+        g_app.state = saved;
+        SyncControlsToUi();
+    }
 
     g_app.state.updateAvailable = false;
     g_app.state.availableUpdate = {};
@@ -500,6 +633,40 @@ int wmain(int argc, wchar_t** argv) {
           "scrolling back restores unclipped service controls");
     DeleteObject(clip);
 
+    // Exercise the real controls with both layout/font scales without changing
+    // the user's Windows display settings. The short viewport forces scrolling.
+    for (UINT dpi : {96u, 144u}) {
+        testLayoutDpi = dpi;
+        RECT suggested{}; GetWindowRect(hwnd, &suggested);
+        SendMessageW(hwnd, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+        g_app.preferencesOpen = true;
+        SyncControlsToUi();
+        SetWindowPos(hwnd, nullptr, 0, 0, Scale(hwnd, kPanelWidth) + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi),
+            Scale(hwnd, 360), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetPanelScroll(Scale(hwnd, PanelLayout{}.modelLabel - kHeaderHeight - 8));
+        check(rect(g_app.comboModel).bottom < rect(g_app.lblEffort).top &&
+              rect(g_app.comboEffort).bottom < rect(g_app.chkDetailedLogs).top &&
+              rect(g_app.btnModels).bottom <= rect(g_app.chkDetailedLogs).top,
+              dpi == 96 ? "100% reviewer controls remain separated in short viewport" : "150% reviewer controls remain separated in short viewport");
+        const auto fuseRect = rect(g_app.chkDestructiveFuse);
+        HDC fuseDc = GetDC(g_app.chkDestructiveFuse);
+        auto oldFuseFont = SelectObject(fuseDc, g_app.fontRegular);
+        SIZE fuseText{};
+        GetWindowTextW(g_app.chkDestructiveFuse, name, static_cast<int>(std::size(name)));
+        GetTextExtentPoint32W(fuseDc, name, static_cast<int>(wcslen(name)), &fuseText);
+        SelectObject(fuseDc, oldFuseFont);
+        ReleaseDC(g_app.chkDestructiveFuse, fuseDc);
+        check(rect(g_app.chkProtectedDelegation).bottom < fuseRect.top && fuseRect.bottom < rect(g_app.chkAutostart).top &&
+              fuseText.cx + Scale(hwnd, 28) <= fuseRect.right - fuseRect.left,
+              dpi == 96 ? "100% destructive fuse label fits without overlap" : "150% destructive fuse label fits without overlap");
+        SetPanelScroll(Scale(hwnd, PanelLayout{}.height));
+        GetClientRect(hwnd, &client);
+        check(rect(g_app.btnCheckUpdate).bottom <= client.bottom,
+              dpi == 96 ? "100% scrolling reaches preference footer" : "150% scrolling reaches preference footer");
+    }
+    testLayoutDpi = 0;
+    RECT restored{}; GetWindowRect(hwnd, &restored);
+    SendMessageW(hwnd, WM_DPICHANGED, 0, reinterpret_cast<LPARAM>(&restored));
     if (interactive) {
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SendMessageW(hwnd, WM_COMMAND, ID_BTN_HIDE, 0);

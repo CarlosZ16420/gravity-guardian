@@ -24,6 +24,7 @@ public sealed class NativeGuardianReviewer(Settings settings,Policy policy) : IR
 
     public async Task<string> ReviewAsync(ReviewInput input,CancellationToken ct)
     {
+        var selection=input.ReviewerSelection??settings.Selection;
         var budgetMs=Math.Min(input.ReviewBudgetMs??int.MaxValue,settings.ReviewTimeoutSeconds*1000);
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(Math.Max(1,budgetMs));ct=deadline.Token;
         var watch=Stopwatch.StartNew();
@@ -33,7 +34,7 @@ public sealed class NativeGuardianReviewer(Settings settings,Policy policy) : IR
         {
             lock(stderr)stderr.Clear();
             await EnsureAsync(ct);started=true;before=Interlocked.Read(ref dispatches);
-            var request=GuardianFacts.Build(input,settings,budgetMs-(int)watch.ElapsedMilliseconds-500);
+            var request=GuardianFacts.Build(input,settings,budgetMs-(int)watch.ElapsedMilliseconds-500,selection);
             if(settings.DetailedLogsActive)
                 await Audit.TryAppendAsync(settings,new{at=DateTimeOffset.UtcNow,@event="guardian_input",requestId=input.Id,conversationId=input.Conversation,
                     protocol=GuardianFacts.Protocol,wire=request,sourceRecordCount=input.NativeRecords?.Count},ct);
@@ -62,7 +63,7 @@ public sealed class NativeGuardianReviewer(Settings settings,Policy policy) : IR
             result=reply["result"]?.AsObject()??throw new InvalidDataException("Native Guardian result missing");
             if(result["actionExecuted"]?.GetValue<bool>()!=false||result["approvalPublished"]?.GetValue<bool>()!=false||
                 result["inferenceDispatchCount"]?.GetValue<int>() is not >0||result["attemptCount"]?.GetValue<int>() is not (>=1 and <=GuardianFacts.MaxReviewAttempts)||
-                Json.Text(result,"model")!=settings.Model||Json.Text(result,"effort")!=settings.Effort||
+                Json.Text(result,"model")!=selection.Model||Json.Text(result,"effort")!=selection.Effort||
                 !Guid.TryParse(Json.Text(result,"guardianThreadId"),out _))throw new InvalidDataException("Native Guardian returned invalid execution or session metadata");
             result["sessionReason"]=reply["sessionReason"]?.DeepClone();
             var text=result["assessment"]?.ToJsonString()??throw new InvalidDataException("Native Guardian assessment missing");
@@ -100,7 +101,7 @@ public sealed class NativeGuardianReviewer(Settings settings,Policy policy) : IR
                 string[] errors;lock(stderr)errors=settings.DetailedLogsActive?stderr.ToArray():stderr.TakeLast(8).ToArray();
                 using var auditDeadline=new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
                 await Audit.TryAppendAsync(settings,new{at=DateTimeOffset.UtcNow,@event="review_usage",requestId=input.Id,conversationId=input.Conversation,
-                    backend="native_guardian",model=settings.Model,effort=settings.Effort,usage,rawNativeUsage=frame?["usage"],nativeBinarySha256=binaryIdentity,
+                    backend="native_guardian",model=selection.Model,effort=selection.Effort,usage,rawNativeUsage=frame?["usage"],nativeBinarySha256=binaryIdentity,
                     upstreamCommit=GuardianFacts.UpstreamCommit,runtime=settings.DetailedLogsActive?runtime:null,baseInstructionsHash=modelIdentity?["baseInstructionsHash"],modelIdentity=settings.DetailedLogsActive?modelIdentity:null,
                     reasonCode=failure?["reasonCode"],rawErrorKind=failure?["rawErrorKind"],httpStatus=failure?["httpStatus"],retryable=failure?["retryable"],retryAfterMs=failure?["retryAfterMs"],
                     inferenceDispatchCount=dispatched,inferenceRequestCountStatus=dispatched.HasValue?"reported_or_observed":"unknown_after_submission",
@@ -255,7 +256,22 @@ public sealed class NativeGuardianReviewer(Settings settings,Policy policy) : IR
     private async Task StopAsync()
     {
         if(process==null)return;
-        try{if(!process.HasExited)process.Kill(entireProcessTree:true);await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));}
+        try
+        {
+            if(!process.HasExited)
+            {
+                try
+                {
+                    using var grace=new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    await process.StandardInput.WriteLineAsync("{\"id\":\"shutdown\",\"operation\":\"shutdown\"}".AsMemory(),grace.Token);
+                    await process.StandardInput.FlushAsync(grace.Token);
+                    await process.WaitForExitAsync(grace.Token);
+                }
+                catch(Exception e)when(e is IOException or InvalidOperationException or OperationCanceledException){ }
+                if(!process.HasExited)process.Kill(entireProcessTree:true);
+            }
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        }
         catch(Exception e)when(e is InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException){ }
         if(drain!=null)try{await drain.WaitAsync(TimeSpan.FromSeconds(1));}catch(TimeoutException){ }
         process.Dispose();process=null;drain=null;

@@ -178,7 +178,7 @@ try {
     Write-PortableJson (Join-Path $Registration 'hooks.json') @{ 'gravity-guardian'=$events }
     Write-PortableJson (Join-Path $Registration 'sidecars/reviewer/sidecar.json') @{
         command=(Join-Path $Layout.app 'runtime/dotnet.exe'); args=@((Join-Path $Layout.app 'scripts/gravity-guardian.dll'),'supervise','--config',$Layout.config)
-        restart_policy='on-failure'; display_name='Gravity Guardian'; description='Native codex-auto-review permission reviewer'
+        restart_policy='on-failure'; display_name='Gravity Guardian'; description='Native Guardian permission reviewer'
     }
     Write-PortableJson (Join-Path $Registration 'binding.json') @{ storageMode='portable'; portableRoot=$Layout.root }
 }
@@ -215,6 +215,7 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
     $backup = Join-Path $Layout.root ('backups/connect-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
     New-Item -ItemType Directory -Path $backup -Force | Out-Null
     $priorLocal = Read-PortableJson $Layout.manifest
+    $priorReviewer = Read-PortableJson $Layout.config
     $hadRegistration = Test-Path -LiteralPath $registration
     if ($hadRegistration) {
         $plugin = Read-PortableJson (Join-Path $registration 'plugin.json')
@@ -246,13 +247,14 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
             }
         } elseif ($previous) { Stop-PortableService $Layout; Clear-DelegatedProtectedGrants -ConfigRoot $configRoot -DataDirectory $Layout.data }
         if (!(Test-Path -LiteralPath $Layout.config)) {
-            $settings = @{ schemaVersion=2; model='codex-auto-review'; effort='low'; enableNativeState=$true; enableNativeRouting=$true; enableDetailedLogs=$false; enableNativeAskHandoff=$false; escalateAuthorizedDenials=$true; delegateProtectedPaths=$true }
+            $settings = @{ schemaVersion=2; enableNativeState=$true; enableNativeRouting=$true; enableDetailedLogs=$false; enableNativeAskHandoff=$false; escalateAuthorizedDenials=$true; delegateProtectedPaths=$true; enableDestructiveCommandFuse=$true }
             if ($legacy) { foreach ($key in $legacy.Keys) { $settings[$key]=$legacy[$key] } }
             foreach ($key in @('dataDirectory','policyDirectory','guardianPath','guardianPrefixArguments','codexHome','antigravityConfigDirectory','transcriptRoots','nativeStateLogPath','pipeName')) { $settings.Remove($key) }
             $settings.schemaVersion=2
             if ($Options.ContainsKey('Proxy')) { $settings.proxy=$Options.Proxy }
             if ($Options.ContainsKey('EnableDetailedLogs')) { $settings.enableDetailedLogs=[bool]$Options.EnableDetailedLogs }
             if ($Options.ContainsKey('ReviewRouting')) { $settings.enableNativeRouting=$Options.ReviewRouting -eq 'Conservative' }
+            Update-ReviewerSelectionConfig $settings
             Write-PortableJson $Layout.config $settings
             $oldPricing=Join-Path $registration 'pricing.json'
             if ($legacy -and (Test-Path -LiteralPath $oldPricing) -and (Get-FileHash -LiteralPath $oldPricing).Hash -ine (Get-FileHash -LiteralPath (Join-Path $Layout.app 'pricing.json')).Hash) {
@@ -260,6 +262,10 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
             }
             $preferences = if ($oldData) { Read-PortableJson (Join-Path $oldData 'panel-settings.json') } else { $null }
             if ($preferences) { Write-PortableJson (Join-Path (Split-Path $Layout.config) 'panel-settings.json') @{ autoCheckUpdates=[bool]$preferences.autoCheckUpdates; autoUpdate=[bool]$preferences.autoUpdate } }
+        } else {
+            $settings = Read-PortableJson $Layout.config
+            Update-ReviewerSelectionConfig $settings
+            Write-PortableJson $Layout.config $settings
         }
         $manifest = @{
             storageMode='portable'; connected=$true; portableRoot=$Layout.root; programDirectory=$Layout.app; pluginDirectory=$registration; configRoot=$configRoot; geminiRoot=$GeminiRoot; antigravityPath=$AntigravityPath
@@ -311,6 +317,7 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
             if (Test-Path -LiteralPath $registration) { Remove-Item -LiteralPath $registration -Recurse -Force }
             if ($hadRegistration) { Copy-PortableVerified (Join-Path $backup 'registration') $registration }
         }
+        if ($priorReviewer) { Write-PortableJson $Layout.config $priorReviewer }
         if ($priorLocal) { Write-PortableJson $Layout.manifest $priorLocal }
         else { Remove-Item -LiteralPath $Layout.manifest -Force -ErrorAction SilentlyContinue }
         if ($legacy) {
@@ -377,6 +384,10 @@ function Restore-PortableUpdate($Layout) {
             if (Test-Path -LiteralPath $target) { [IO.File]::Replace($pending, $target, (Join-Path $backup ($name+'.replaced')), $true) }
             else { Move-Item -LiteralPath $pending -Destination $target }
         }
+    }
+    $savedReviewer = Join-Path $backup 'approval.json'
+    if (Test-Path -LiteralPath $savedReviewer -PathType Leaf) {
+        Write-PortableJson $Layout.config (Read-PortableJson $savedReviewer)
     }
     $manifest = Read-PortableJson $Layout.manifest
     if ($manifest -and (Read-PortableJson (Join-Path $manifest.pluginDirectory 'binding.json')).portableRoot -ieq $Layout.root) {
@@ -458,6 +469,7 @@ function Update-Portable($Layout, [string]$PackageZip, [string]$ExpectedSha256, 
     $backup = Join-Path $Layout.root ('backups/update-'+$id)
     New-Item -ItemType Directory -Path $backup -Force | Out-Null
     foreach ($name in @('GravityGuardian.exe','portable.json','README.md')) { Copy-Item -LiteralPath (Join-Path $Layout.root $name) -Destination (Join-Path $backup $name) }
+    if (Test-Path -LiteralPath $Layout.config -PathType Leaf) { Copy-Item -LiteralPath $Layout.config -Destination (Join-Path $backup 'approval.json') }
     $record = Join-Path $Layout.data 'update-transaction.json'
     Write-PortableJson $record @{ portableRoot=$Layout.root; backup=('backups/update-'+$id); workerPid=$PID; workerStarted=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToFileTimeUtc().ToString() }
     try {
@@ -471,6 +483,11 @@ function Update-Portable($Layout, [string]$PackageZip, [string]$ExpectedSha256, 
             [IO.File]::Replace($pending,(Join-Path $Layout.root $name),(Join-Path $backup ($name+'.swap')),$true)
         }
         & $report 'starting_service' 7 92 'Starting updated approval service and checking health' ''
+        $reviewerConfig = Read-PortableJson $Layout.config
+        if ($reviewerConfig) {
+            Update-ReviewerSelectionConfig $reviewerConfig
+            Write-PortableJson $Layout.config $reviewerConfig
+        }
         if ($manifest -and (Read-PortableJson (Join-Path $manifest.pluginDirectory 'binding.json')).portableRoot -ieq $Layout.root) {
             Write-PortableRegistration $Layout $manifest.pluginDirectory
             Remove-Item -LiteralPath (Join-Path $Layout.data 'uninstalled') -Force -ErrorAction SilentlyContinue

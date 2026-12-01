@@ -5,6 +5,7 @@ namespace AgApproval;
 
 public sealed record ReviewInput(string Id,string Hash,string Conversation,string Tool,string Cwd,string Prompt,string EvidenceHash)
 {
+    public ReviewerSelection? ReviewerSelection { get; init; }
     public string ActionFingerprint { get; init; } = "";
     public string AuthorizationRevision { get; init; } = "";
     public string EvidenceRevision => EvidenceHash;

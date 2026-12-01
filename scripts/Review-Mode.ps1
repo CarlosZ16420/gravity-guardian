@@ -176,11 +176,19 @@ function Restore-CodexReviewMode([string]$ConfigRoot,[object[]]$Changes=@()) {
         Move-Item -LiteralPath $taskTemporary -Destination $taskChange.path -Force
     }
 }
+function Update-ReviewerSelectionConfig([System.Collections.IDictionary]$Config) {
+    if (!$Config.Contains('model')) { $Config['model'] = 'codex-auto-review' }
+    if (!$Config.Contains('effort')) { $Config['effort'] = 'low' }
+    if (!$Config.Contains('customModels')) { $Config['customModels'] = @() }
+    if (!$Config.Contains('reviewerSettingsVersion')) { $Config['reviewerSettingsVersion'] = 1 }
+}
+
 function Update-ApprovalReviewerConfig {
     param(
         [System.Collections.IDictionary]$Config,
         [string]$PluginDirectory
     )
+    Update-ReviewerSelectionConfig $Config
     if (!$Config.Contains('enableNativeState') -or $Config['reviewerBackend'] -eq 'Cli') {
         $Config['enableNativeState'] = $true
     }
@@ -194,6 +202,7 @@ function Update-ApprovalReviewerConfig {
         enableNativeAskHandoff = $false
         escalateAuthorizedDenials = $true
         delegateProtectedPaths = $true
+        enableDestructiveCommandFuse = $true
         maxNativeHistoryBytes = 8388608
         enableDetailedLogs = $false
         maxLogSegmentBytes = 16777216

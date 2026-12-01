@@ -188,7 +188,7 @@ $taskResolvedAntigravity = if ([string]::IsNullOrWhiteSpace($AntigravityPath)) {
 $taskCodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
 
 $taskApproval = @{
-    model = 'codex-auto-review'; effort = 'low'; proxy = $Proxy
+    proxy = $Proxy
     codexHome = $taskCodexHome; dataDirectory = $taskData
     antigravityConfigDirectory = $taskConfigRoot; policyDirectory = (Join-Path $taskPlugin 'policy/effective-codex')
     transcriptRoots = @((Join-Path $GeminiRoot 'antigravity/brain'), (Join-Path $GeminiRoot 'antigravity-cli/brain'), (Join-Path $GeminiRoot 'antigravity-ide/brain'))
@@ -198,6 +198,7 @@ $taskApproval = @{
     enableNativeAskHandoff = $false
     escalateAuthorizedDenials = $true
     delegateProtectedPaths = $true
+    enableDestructiveCommandFuse = $true
     enableDetailedLogs = [bool]$EnableDetailedLogs; maxLogSegmentBytes = 16777216
 }
 
@@ -206,7 +207,7 @@ if ($taskOldApproval) {
         proxy = 'Proxy'; enableDetailedLogs = 'EnableDetailedLogs'; enableNativeRouting = 'ReviewRouting'
     }
     foreach ($taskKey in $taskOldApproval.Keys) {
-        if ($taskKey -in @('dataDirectory','antigravityConfigDirectory','model','effort')) { continue }
+        if ($taskKey -in @('dataDirectory','antigravityConfigDirectory')) { continue }
         if ($taskInstallOptions.ContainsKey($taskKey) -and $PSBoundParameters.ContainsKey($taskInstallOptions[$taskKey])) { continue }
         $taskApproval[$taskKey] = $taskOldApproval[$taskKey]
     }
@@ -216,7 +217,7 @@ $taskApproval | ConvertTo-Json -Depth 8 | Set-Utf8NoBom -LiteralPath (Join-Path 
 
 $taskSidecar = Join-Path $taskStage 'sidecars/reviewer'
 New-Item -ItemType Directory -Path $taskSidecar -Force | Out-Null
-@{command = $taskRuntime; args = @((Join-Path $taskPlugin 'scripts/gravity-guardian.dll'), 'supervise', '--config', (Join-Path $taskPlugin 'approval.json')); restart_policy = 'on-failure'; display_name = 'Gravity Guardian'; description = 'Native codex-auto-review permission reviewer'} |
+@{command = $taskRuntime; args = @((Join-Path $taskPlugin 'scripts/gravity-guardian.dll'), 'supervise', '--config', (Join-Path $taskPlugin 'approval.json')); restart_policy = 'on-failure'; display_name = 'Gravity Guardian'; description = 'Native Guardian permission reviewer'} |
     ConvertTo-Json -Depth 8 | Set-Utf8NoBom -LiteralPath (Join-Path $taskSidecar 'sidecar.json') -Encoding utf8
 
 $taskAssembly = Join-Path $taskPlugin 'scripts/gravity-guardian.dll'

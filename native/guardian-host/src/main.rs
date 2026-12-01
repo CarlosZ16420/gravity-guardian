@@ -2,6 +2,7 @@
 mod bootstrap;
 use anyhow::{Context, ensure};
 use codex_core_api::*;
+use codex_protocol::openai_models::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-const PROTOCOL: &str = "ag-guardian-v4";
+const PROTOCOL: &str = "ag-guardian-v5";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UPSTREAM: &str = "3d86e43b075adeba2193ec5c22ac92f55afd82e6";
 const MAX_FRAME: usize = 12 * 1024 * 1024;
@@ -34,6 +35,8 @@ struct Authorization {
 struct Request {
     id: String,
     operation: String,
+    #[serde(default)] model: Option<String>,
+    #[serde(default)] effort: Option<String>,
     #[serde(default)] scope: String,
     #[serde(default)] conversation_id: Option<String>,
     #[serde(default)] history: Vec<Value>,
@@ -44,7 +47,7 @@ struct Request {
     #[serde(default = "default_timeout")] timeout_ms: u64,
 }
 fn default_timeout() -> u64 { 80_000 }
-struct Parent { thread: Arc<CodexThread>, id: ThreadId, conversation_id: Option<String>, history: Vec<Value>, policy: String, touched: Instant, reviews: usize, base_input: Option<i64>, last_input: i64 }
+struct Parent { thread: Arc<CodexThread>, id: ThreadId, model: String, effort: String, conversation_id: Option<String>, history: Vec<Value>, policy: String, touched: Instant, reviews: usize, base_input: Option<i64>, last_input: i64 }
 fn needs_checkpoint(reviews: usize, base_input: Option<i64>, last_input: i64) -> bool {
     reviews >= MAX_PARENT_REVIEWS
         || base_input.is_some_and(|base| last_input.saturating_sub(base) >= MAX_REVIEW_INPUT_GROWTH)
@@ -86,6 +89,7 @@ fn read_request(input: &mut impl BufRead) -> anyhow::Result<Option<Request>> {
     Ok(Some(serde_json::from_slice(&frame)?))
 }
 fn validate(r: &Request) -> anyhow::Result<()> {
+    selection(r)?;
     ensure!(!r.id.is_empty() && r.id.len() <= 128, "invalid request id");
     ensure!(r.scope.len() == 64 && r.scope.bytes().all(|b| b.is_ascii_hexdigit()), "invalid scope");
     if let Some(cid) = &r.conversation_id {
@@ -115,6 +119,16 @@ fn validate(r: &Request) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn selection(r: &Request) -> anyhow::Result<(&str, String, ReasoningEffort)> {
+    let model = r.model.as_deref().context("missing model")?;
+    ensure!(!model.is_empty() && model.len() <= 128 && model.bytes().all(|b|
+        b.is_ascii_alphanumeric() || b"-_.:/".contains(&b)), "invalid model ID");
+    let effort = r.effort.as_deref().context("missing effort")?.to_ascii_lowercase();
+    ensure!(matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max"), "invalid effort");
+    let parsed = serde_json::from_value(json!(effort))?;
+    Ok((model, effort, parsed))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -199,7 +213,7 @@ fn configure_host(config: &mut Config) -> anyhow::Result<()> {
         Feature::CodeMode, Feature::CodeModeHost, Feature::ShellTool, Feature::GuardianConversationHistoryTools,
         Feature::GuardianV3, Feature::GuardianV2DecisionsComparison, Feature::BrowserUse,
         Feature::BrowserUseExternal, Feature::ComputerUse, Feature::ImageGeneration,
-        Feature::WebSearchRequest, Feature::WebSearchCached, Feature::ApplyPatchFreeform] {
+        Feature::WebSearchRequest, Feature::WebSearchCached, Feature::ApplyPatchFreeform, Feature::ViewImage] {
         config.features.set_enabled(f, false)?;
     }
     config.features.set_enabled(Feature::SkipHostSkillDiscovery, true)?;
@@ -254,6 +268,7 @@ async fn serve(config: Config, auth: Arc<AuthManager>, manager: Arc<ThreadManage
                     "inferenceDispatchCount":0,"attemptCount":0}));
             }
             // Codex can select a different account while this host is running.
+            let (req_model, req_effort, reasoning_effort) = selection(&request)?;
             if auth.reload_with_cached_auth().await.is_err() {
                 for (_, parent) in parents.drain() { retire(&manager, parent).await; }
                 return Ok(json!({"id":request.id,"ok":false,"sessionRetired":true,
@@ -277,9 +292,9 @@ async fn serve(config: Config, auth: Arc<AuthManager>, manager: Arc<ThreadManage
                     "inferenceDispatchCount":0,"attemptCount":0,"sessionReason":reset}));
             }
             let compatible = parents.get(&request.scope).is_some_and(|p|
-                p.touched.elapsed() < Duration::from_secs(1800) && !needs_checkpoint(p.reviews, p.base_input, p.last_input) && request.extra_policy == p.policy && request.history.starts_with(&p.history));
+                p.model == req_model && p.effort == req_effort && p.touched.elapsed() < Duration::from_secs(1800) && !needs_checkpoint(p.reviews, p.base_input, p.last_input) && request.extra_policy == p.policy && request.history.starts_with(&p.history));
             if !compatible {
-                if let Some(old) = parents.remove(&request.scope) { reset = if needs_checkpoint(old.reviews, old.base_input, old.last_input) {"review_budget_checkpoint"} else {"history_rewrite_or_idle"}; retire(&manager, old).await; }
+                if let Some(old) = parents.remove(&request.scope) { reset = if old.model != req_model || old.effort != req_effort {"reviewer_selection_changed"} else if needs_checkpoint(old.reviews, old.base_input, old.last_input) {"review_budget_checkpoint"} else {"history_rewrite_or_idle"}; retire(&manager, old).await; }
                 if let Some(cid) = &request.conversation_id {
                     let stale_scopes: Vec<String> = parents.iter()
                         .filter(|(key, parent)| *key != &request.scope && parent.conversation_id.as_deref() == Some(cid.as_str()))
@@ -296,9 +311,11 @@ async fn serve(config: Config, auth: Arc<AuthManager>, manager: Arc<ThreadManage
                     retire(&manager, parents.remove(&oldest).unwrap()).await;
                 }
                 let mut parent_config = config.clone();
+                parent_config.model = Some(req_model.to_owned());
+                parent_config.model_reasoning_effort = Some(reasoning_effort.clone());
                 parent_config.guardian_extra_policy = Some(request.extra_policy.clone());
                 let NewThread {thread_id, thread, ..} = manager.start_thread(StartThreadOptions::new(parent_config)).await?;
-                parents.insert(request.scope.clone(), Parent {thread, id: thread_id, conversation_id: request.conversation_id.clone(), history: Vec::new(), policy: request.extra_policy.clone(), touched: Instant::now(), reviews: 0, base_input: None, last_input: 0});
+                parents.insert(request.scope.clone(), Parent {thread, id: thread_id, model: req_model.to_owned(), effort: req_effort.clone(), conversation_id: request.conversation_id.clone(), history: Vec::new(), policy: request.extra_policy.clone(), touched: Instant::now(), reviews: 0, base_input: None, last_input: 0});
             } else { reset = "continued"; }
             let parent = parents.get_mut(&request.scope).unwrap();
             let delta = request.history[parent.history.len()..].to_vec();
@@ -311,7 +328,7 @@ async fn serve(config: Config, auth: Arc<AuthManager>, manager: Arc<ThreadManage
             let cancellation = CancellationToken::new();
             let authorization = serde_json::to_value(request.authorization.as_ref().context("missing validated authorization")?)?;
             let review = parent.thread.assess_external_guardian(
-                Value::Array(delta), request.action.clone(), request.host_facts.clone(), authorization, remaining, cancellation.clone(),
+                Value::Array(delta), request.action.clone(), request.host_facts.clone(), authorization, req_model.to_owned(), reasoning_effort, remaining, cancellation.clone(),
             );
             let watch_login = async {
                 loop {
@@ -393,12 +410,25 @@ async fn retire(manager: &ThreadManager, parent: Parent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn request() -> Value { json!({"id":"test","operation":"assess","scope":"a".repeat(64),"timeoutMs":5000,
+    fn request() -> Value { json!({"id":"test","operation":"assess","model":"gpt-6-luna","effort":"low","scope":"a".repeat(64),"timeoutMs":5000,
         "history":[{"type":"message","role":"assistant","content":[{"type":"input_text","text":"Observed context"}]}],
         "authorization":{"user_instructions":[{"position":1,"text":"Do not execute"}],"project_rules":[]},
         "action":{"type":"function_call","call_id":"call-test","name":"write_file","arguments":"{}"}}) }
     #[test] fn accepts_evidence_without_executing() {
         let r:Request=serde_json::from_value(request()).unwrap(); assert!(validate(&r).is_ok());
+    }
+    #[test] fn rejects_missing_or_unsafe_reviewer_selection() {
+        for model in [json!(null), json!(""), json!("bad model"), json!("a\n"), json!("a".repeat(129))] {
+            let mut value = request(); value["model"] = model;
+            assert!(validate(&serde_json::from_value(value).unwrap()).is_err());
+        }
+        for effort in [json!(null), json!(""), json!("ultra"), json!(" low")] {
+            let mut value = request(); value["effort"] = effort;
+            assert!(validate(&serde_json::from_value(value).unwrap()).is_err());
+        }
+        let mut value = request(); value["model"] = json!("custom/reviewer:v1"); value["effort"] = json!("MAX");
+        let r: Request = serde_json::from_value(value).unwrap();
+        assert!(validate(&r).is_ok()); assert_eq!(selection(&r).unwrap().1, "max");
     }
     #[test] fn rejects_privileged_evidence_roles_and_missing_users() {
         for role in ["developer","system","user"] { let mut value=request();value["history"][0]["role"]=json!(role);

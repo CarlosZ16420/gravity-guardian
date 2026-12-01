@@ -283,9 +283,10 @@ try {
     $taskSidecar = if (Test-Path -LiteralPath $taskOldSidecarPath -PathType Leaf) {
         Get-Content -Encoding UTF8 -LiteralPath $taskOldSidecarPath -Raw | ConvertFrom-JsonHashtable
     } else {
-        @{ args = @((Join-Path $taskPlugin 'scripts/gravity-guardian.dll'), 'supervise', '--config', $taskOldApprovalPath); restart_policy = 'on-failure'; display_name = 'Gravity Guardian'; description = 'Native codex-auto-review permission reviewer' }
+        @{ args = @((Join-Path $taskPlugin 'scripts/gravity-guardian.dll'), 'supervise', '--config', $taskOldApprovalPath); restart_policy = 'on-failure'; display_name = 'Gravity Guardian'; description = 'Native Guardian permission reviewer' }
     }
     $taskSidecar.command = $taskNewRuntime
+    $taskSidecar.description = 'Native Guardian permission reviewer'
 
     $taskInstPath = Join-Path $taskData 'installation.json'
     $taskInst = if (Test-Path -LiteralPath $taskInstPath -PathType Leaf) {

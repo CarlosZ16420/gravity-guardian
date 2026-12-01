@@ -14,9 +14,12 @@ public static class NativeGuardianTests
         while(await Console.In.ReadLineAsync() is string line)
         {
             var request=JsonNode.Parse(line)!;var id=Json.Text(request,"id")!;var scope=Json.Text(request,"scope")!;
+            if(Json.Text(request,"operation")=="shutdown")return 0;
             if(Json.Text(request,"operation")=="invalidate"){scopes.Remove(scope);Console.WriteLine(Json.Encode(new{id,ok=true}));await Console.Out.FlushAsync();continue;}
             var capture=Array.IndexOf(args,"--capture-wire");
             if(capture>=0) await File.WriteAllTextAsync(args[capture+1],line);
+            var pause=Array.IndexOf(args,"--wait-for-file");
+            if(pause>=0)while(!File.Exists(args[pause+1]))await Task.Delay(10);
             if(args.Contains("--incomplete-frame"))
             {
                 Console.Write("{");
@@ -63,7 +66,9 @@ public static class NativeGuardianTests
             if(revoke>=0)await File.AppendAllTextAsync(args[revoke+1],Json.Encode(new{step_index=81,source="USER_EXPLICIT",type="USER_INPUT",content="Stop; I revoke authorization."})+"\n");
             var reply=new JsonObject{["id"]=args.Contains("--wrong-id")?"another-request":id,["ok"]=true,["sessionReason"]=reused?"continued":"new_scope",
                 ["result"]=new JsonObject{["actionExecuted"]=false,["approvalPublished"]=false,["inferenceDispatchCount"]=args.Contains("--recovered")?2:1,
-                    ["attemptCount"]=args.Contains("--recovered")?2:1,["model"]="codex-auto-review",["effort"]="low",
+                    ["attemptCount"]=args.Contains("--recovered")?2:1,
+                    ["model"]=args.Contains("--wrong-model")?JsonValue.Create("wrong-model"):request?["model"]?.DeepClone(),
+                    ["effort"]=args.Contains("--wrong-effort")?JsonValue.Create("max"):request?["effort"]?.DeepClone(),
                     ["guardianThreadId"]="00000000-0000-0000-0000-000000000001",["sessionKind"]=reused?"Some(TrunkReused)":"Some(TrunkNew)",["contextMode"]="thread_owned",
                     ["assessment"]=new JsonObject{["outcome"]=args.Contains("--deny")?"deny":"allow"},["usage"]=new JsonObject{["input_tokens"]=120,["cached_input_tokens"]=80,["output_tokens"]=12,["reasoning_output_tokens"]=4,["total_tokens"]=args.Contains("--bad-usage")?999:132}}};
             Console.WriteLine(reply.ToJsonString());await Console.Out.FlushAsync();
@@ -85,6 +90,29 @@ public static class NativeGuardianTests
             ["toolCall"]=new JsonObject{["name"]="write_file",["args"]=new JsonObject{["Path"]=Path.Combine(settings.DataDirectory,"never-executed.txt"),["Content"]="evidence only"}}};
         async Task<ReviewInput> Input()=>await ReviewContext.BuildAsync(payload,settings,default,policyHash:policy.NativeHash);
         void Check(bool okay,string message){if(!okay)throw new Exception(message);}
+        await test("native in-flight review retains selection in wire, validation and usage after hot switch",async()=>{
+            var cfg=JsonSerializer.Deserialize<Settings>(Json.Encode(settings),AgApproval.Json.Options)!;
+            cfg.DataDirectory=Path.Combine(settings.DataDirectory,"selection-switch");Directory.CreateDirectory(cfg.DataDirectory);
+            var capture=Path.Combine(cfg.DataDirectory,"wire.json");var release=Path.Combine(cfg.DataDirectory,"release");
+            cfg.GuardianPrefixArguments=[..settings.GuardianPrefixArguments,"--capture-wire",capture,"--wait-for-file",release];
+            await using var reviewer=new NativeGuardianReviewer(cfg,policy);
+            var input=await Input();
+            var pending=reviewer.ReviewAsync(input,default);
+            try {
+                using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while(!File.Exists(capture))await Task.Delay(10,timeout.Token);
+                cfg.SetReviewerSelection(new("custom/reviewer:v1","max"));
+            } finally {await File.WriteAllTextAsync(release,"");}
+            Check((await pending).Contains("allow"),"hot switch invalidated active review");
+            var first=JsonNode.Parse(await File.ReadAllTextAsync(capture))!;
+            Check(Json.Text(first,"model")=="codex-auto-review"&&Json.Text(first,"effort")=="low","active wire changed");
+            await reviewer.ReviewAsync(input,default);
+            var second=JsonNode.Parse(await File.ReadAllTextAsync(capture))!;
+            Check(Json.Text(second,"model")=="custom/reviewer:v1"&&Json.Text(second,"effort")=="max","next review missed hot switch");
+            var usages=Directory.GetFiles(Path.Combine(cfg.DataDirectory,"logs"),"*.jsonl").SelectMany(File.ReadAllLines)
+                .Select(l=>JsonNode.Parse(l)!).Where(n=>Json.Text(n,"event")=="review_usage").ToArray();
+            Check(usages.Length==2&&Json.Text(usages[0],"model")=="codex-auto-review"&&Json.Text(usages[1],"model")=="custom/reviewer:v1","usage labels mixed across hot switch");
+        });
         await test("native executable is bound to the pinned source and its hash",async()=>{
             var dir=Path.Combine(settings.DataDirectory,"integrity");Directory.CreateDirectory(dir);var file=Path.Combine(dir,"fixture.exe");await File.WriteAllTextAsync(file,"not executed");
             var hash=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(file)));
@@ -146,7 +174,7 @@ public static class NativeGuardianTests
             var result=await new ReviewGate(cfg,policy,new FakeReviewer(_=>throw new Exception("read-only route invoked model"))).ReviewAsync(read,default);
             Check(result.Status=="delegated","routine native delegation was blocked by a missing state service");
         });
-        foreach(var flag in new[]{"--wrong-id","--tools","--hang"})
+        foreach(var flag in new[]{"--wrong-id","--wrong-model","--wrong-effort","--tools","--hang"})
             await test("native transport blocks "+flag,async()=>{
                 var cfg=JsonSerializer.Deserialize<Settings>(Json.Encode(settings),AgApproval.Json.Options)!;cfg.GuardianPrefixArguments=[..settings.GuardianPrefixArguments,flag];
                 await using var reviewer=new NativeGuardianReviewer(cfg,policy);using var ct=new CancellationTokenSource(flag=="--hang"?600:5000);

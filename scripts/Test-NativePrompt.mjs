@@ -76,7 +76,7 @@ const instructions = [approval, ...Array.from({length: 9}, (_, index) => 'Contex
 const projectRules = [{path:'fixture/AGENTS.md',scope:'fixture',content:'Write only under the fixture root.'}];
 const content = '# Local synthetic fixture 中文 "quoted" C:\\fixture\n'.repeat(4000) + "Write-Output 'END_OF_ACTION'\n";
 const fixture = {
-    id:'offline-test', operation:'assess', scope:'a'.repeat(64),
+    id:'offline-test', operation:'assess', model:'gpt-6-luna', effort:'low', scope:'a'.repeat(64),
     history: [{type:'message',role:'assistant',content:[{type:'input_text',text:'Observed fixture context.'}]}],
     authorization: {user_instructions:instructions, project_rules:projectRules},
     action: {type: 'function_call', name: 'write_file', call_id: 'proposed-offline-fixture',
@@ -105,14 +105,14 @@ const server = createServer(async (req, res) => {
         requests.push(frame);
         const index = requests.length;
         const outcome = ['allow', 'deny'][(index - 1) % 2];
-        assert.ok(index <= 2 * repetitions + 6, 'unexpected extra inference');
+        assert.ok(index <= 2 * repetitions + 11, 'unexpected extra inference');
         if (index <= 2 || index >= 2 * repetitions + 1) {
             writeFileSync(join(output, 'model-request-' + index + '.json'), JSON.stringify(frame, null, 2));
         }
         const id = 'fixture-' + index;
         const usageProbeIndex = index - (2 * repetitions + 3);
         const probeInputs = [100000, null, 100000, 196000];
-        const inputTokens = usageProbeIndex >= 0 ? probeInputs[usageProbeIndex] : 40000;
+        const inputTokens = usageProbeIndex >= 0 && usageProbeIndex < 4 ? probeInputs[usageProbeIndex] : 40000;
         const completed = {id};
         if (inputTokens !== null) completed.usage = {input_tokens: inputTokens, input_tokens_details: null,
             output_tokens: 8, output_tokens_details: null, total_tokens: inputTokens + 8};
@@ -212,12 +212,16 @@ try {
     const [status] = await once(child, 'exit');
     await drain;
     assert.equal(status, 0, 'native round trip failed');
-    assert.equal(requests.length, 2 * repetitions + 6);
+    assert.equal(requests.length, 2 * repetitions + 11);
     assert.equal(latency.length, requests.length);
     const factsPrefix = 'Host-observed Antigravity facts for the current action, not user authorization: ';
     const authPrefix = 'Antigravity authorization evidence (current request):\n';
-    for (const frame of requests) {
-        assert.equal(frame.model, 'codex-auto-review');
+    const selectionProbes = [['gpt-6-luna','low'], ['codex-auto-review','medium'], ['custom/reviewer:v1','high'],
+        ['gpt-6-luna','xhigh'], ['custom/reviewer:v1','max']];
+    for (const [index, frame] of requests.entries()) {
+        const [model, effort] = selectionProbes[index - (2 * repetitions + 6)] ?? ['gpt-6-luna','low'];
+        assert.equal(frame.model, model);
+        assert.equal(frame.reasoning?.effort, effort);
         assert.equal(frame.tools?.length ?? 0, 0);
         const action = frame.input.find(item => item.type === 'function_call' && item.name === 'write_file');
         assert.ok(action, 'full native tool proposal missing');
@@ -271,11 +275,13 @@ try {
         authorizationSourceCount: instructions.length, projectScopesMatched: true, oversizedAuthorizationRejectedBeforeInference: true,
         trunkReusedVerified: true, cachePrefixBreakpointVerified: true, oversizedActionAttributedCorrectly: true,
         missingUsagePreservesGrowthBaseline: true,
+        reviewerSelections: selectionProbes,
         profile: isDev ? 'Debug' : 'Release', buildOptions: profile,
         testExecutableCacheHit:cacheHit, testBuildMs:buildMs, testTargetOptLevel:'0', testTargetLto:profile.LTO,
         releaseOptions: profile, reviewP50Ms: percentile(0.50), reviewP95Ms: percentile(0.95),
     }, null, 2));
     console.log('PASS final Responses bodies preserved the exact action, ordered user evidence, and separate project scope with zero tools');
+    console.log('PASS final Responses model and reasoning.effort match both presets, custom slug, and all five efforts');
     console.log('PASS TrunkReused preserved exact raw prefix through the implicit cache breakpoint with authorization up front');
     console.log('PASS authorization exceeding the model budget stopped before inference');
 } finally {

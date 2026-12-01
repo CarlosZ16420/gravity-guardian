@@ -16,6 +16,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
     private int waiting;
     public async Task<GateResponse> ReviewAsync(JsonNode payload, CancellationToken ct)
     {
+        var selection=settings.Selection;
         string id = Guid.NewGuid().ToString("N"), actionHash = "";
         var watch = Stopwatch.StartNew();
         GateResponse result = null!;
@@ -45,7 +46,8 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
                 contextReadyMs = watch.ElapsedMilliseconds;
                 id = input.Id; actionHash = input.Hash;
                 phase = "routing";
-                var redirect = ProtectedPathDelegation.EvaluateFallbackRedirect(input, settings);
+                var redirect = ProtectedPathDelegation.EvaluateFallbackRedirect(input, settings)
+                    ?? DestructiveCommandGuard.Evaluate(input, settings);
                 if (redirect != null)
                 {
                     result = redirect;
@@ -94,8 +96,8 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
             else queueMs=0;
             phase="audit";
             if(input!=null && settings.DetailedLogsActive)
-                await Audit.TryAppendAsync(settings,new { at=DateTimeOffset.UtcNow, @event="review_context",requestId=id,actionHash,model=route?.Route=="model"?settings.Model:null,effort=route?.Route=="model"?settings.Effort:null,policyHash=policy.NativeHash,adapterInstructionHash=ReviewAdapter.Hash,reviewInput=JsonNode.Parse(input.Prompt),sourceUserRecords=input.SourceUserRecords },deadline.Token);
-            if(route == null) { /* result already assigned by ProtectedPathDelegation fallback redirect */ }
+                await Audit.TryAppendAsync(settings,new { at=DateTimeOffset.UtcNow, @event="review_context",requestId=id,actionHash,model=route?.Route=="model"?selection.Model:null,effort=route?.Route=="model"?selection.Effort:null,policyHash=policy.NativeHash,adapterInstructionHash=ReviewAdapter.Hash,reviewInput=JsonNode.Parse(input.Prompt),sourceUserRecords=input.SourceUserRecords },deadline.Token);
+            if(route == null) { /* result already assigned by a local redirect or fuse */ }
             else if(route.Route=="native") result=GateResponse.Delegate(id,actionHash,route);
             else
             {
@@ -113,7 +115,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
                     await guard.BeginAsync(modelInput,deadline.Token);
                     phase = "reviewer";reviewerStartedMs=watch.ElapsedMilliseconds;
                     modelInvoked=true;
-                    assessmentText = await reviewer.ReviewAsync(modelInput with{ReviewBudgetMs=Math.Max(1,settings.ReviewTimeoutSeconds*1000-(int)watch.ElapsedMilliseconds)}, deadline.Token);
+                    assessmentText = await reviewer.ReviewAsync(modelInput with{ReviewerSelection=selection,ReviewBudgetMs=Math.Max(1,settings.ReviewTimeoutSeconds*1000-(int)watch.ElapsedMilliseconds)}, deadline.Token);
                     assessmentReadyMs = watch.ElapsedMilliseconds;reviewerMs=assessmentReadyMs-reviewerStartedMs;
                     phase = "assessment";
                     result = policy.Apply(assessmentText, id, actionHash);policyResult=result;
@@ -179,11 +181,11 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
             materialRevision=input?.MaterialRevision,authorizationSources=input?.AuthorizationSources,nativeSegment=input?.NativeSegment,
             inputVersion=ReviewAdapter.InputVersion,adapterVersion=ReviewAdapter.Version,adapterInstructionHash=ReviewAdapter.Hash,transportVersion=ReviewAdapter.TransportVersion,
             reviewerInvoked=modelInvoked,modelCallEvidence=assessmentText!=null,reviewerMs,reviewMs=reviewerMs,guardState,
-            decisionSource=policyResult!=null?"guardian":result.ReasonCode is "duplicate_policy_denial" or "policy_denied_user_authorized"?"recorded_guardian":result.ReasonCode=="host_protected_redirect"?"host_redirect":route?.Route=="native"?"native_delegation":result.Decision=="ask"?"native_ask":"bridge",
+            decisionSource=result.ReasonCode is "cmd_recursive_delete" or "dynamic_recursive_delete" or "disk_root_recursive_delete"?"local_fuse":policyResult!=null?"guardian":result.ReasonCode is "duplicate_policy_denial" or "policy_denied_user_authorized"?"recorded_guardian":result.ReasonCode=="host_protected_redirect"?"host_redirect":route?.Route=="native"?"native_delegation":result.Decision=="ask"?"native_ask":"bridge",
             verdict=policyResult?.Decision=="auto_approve"?"allow":policyResult?.Decision??(result.ReasonCode is "duplicate_policy_denial" or "policy_denied_user_authorized"?"deny":null),
             hookDecision=result.Decision,rawErrorKind=failure?["rawErrorKind"],httpStatus=failure?["httpStatus"],
             retryable=failure?["retryable"],retryAfterMs=failure?["retryAfterMs"],
-            model = route?.Route=="native"?null:settings.Model, effort = route?.Route=="native"?null:settings.Effort,
+            model = route?.Route=="model"?selection.Model:null, effort = route?.Route=="model"?selection.Effort:null,
             route=route?.Route,ruleId=route?.RuleId,ruleVersion=ReviewRoute.Version,phase, queueMs, contextReadyMs, assessmentReadyMs,
             reviewTimeoutSeconds = settings.ReviewTimeoutSeconds, elapsedMs = watch.ElapsedMilliseconds };
         using(var completedAuditDeadline=new CancellationTokenSource(TimeSpan.FromMilliseconds(500)))
