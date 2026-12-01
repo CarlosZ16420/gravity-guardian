@@ -37,7 +37,7 @@ public static class DestructiveCommandGuard
                         if (flag.Equals("/c", StringComparison.OrdinalIgnoreCase) || flag.Equals("/k", StringComparison.OrdinalIgnoreCase))
                         {
                             if (CmdDeletes(segment[tokens[i].End..]))
-                                return Block(input, "cmd_recursive_delete", "禁止跨 Shell（cmd /c rd /s）递归删除目录，请改用 PowerShell 原生 Remove-Item -LiteralPath '<明确绝对路径>' -Recurse 重新提交。");
+                                return Block(input, "cmd_recursive_delete", "禁止跨 Shell（cmd /c rd、rmdir、del、erase /s）递归删除，请改用 PowerShell 原生 Remove-Item -LiteralPath '<明确绝对路径>' -Recurse 重新提交。");
                             break;
                         }
                         if (!flag.StartsWith('/')) break;
@@ -311,7 +311,7 @@ public static class DestructiveCommandGuard
             head = head[(head.LastIndexOf('\\') + 1)..];
             if (head.Length >= 2 && head[1] == ':') head = head[2..];
             head = Path.GetFileNameWithoutExtension(head);
-            if ((head.Equals("rd", StringComparison.OrdinalIgnoreCase) || head.Equals("rmdir", StringComparison.OrdinalIgnoreCase)) &&
+            if (new[] { "rd", "rmdir", "del", "erase" }.Contains(head, StringComparer.OrdinalIgnoreCase) &&
                 tokens.Skip(1).Select(t => t.Text).Prepend(flags).Any(t => t.StartsWith('/') &&
                     t.Split('/').Skip(1).Any(f => f.Equals("s", StringComparison.OrdinalIgnoreCase)))) return true;
         }
@@ -334,6 +334,9 @@ public static class DestructiveCommandGuard
     private static bool IsRoot(string path)
     {
         path = path.Replace('/', '\\');
+        // A terminal all-items wildcard has the same scope as its containing root.
+        if (path.EndsWith("\\*", StringComparison.Ordinal)) path = path[..^1];
+        else if (path.EndsWith("\\*.*", StringComparison.Ordinal)) path = path[..^3];
         if (path.StartsWith("\\\\?\\", StringComparison.Ordinal))
         {
             path = path[4..];

@@ -8,7 +8,7 @@
 Windows 上的 Antigravity 工具审批助手。<br>
 内置 Codex Native Guardian，审核请求、反馈原因、统计用量。
 
-![Source version](https://img.shields.io/badge/source-0.6.8-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.9-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -22,14 +22,15 @@ Antigravity 发起工具请求，Guardian 结合用户指令与项目规则进�
 
 [![审批总览：接管开关、用量、缓存命中率和估算费用，数据为演示值](assets/readme/panel-showcase.zh-CN.png)](assets/readme/panel-showcase.zh-CN.png)
 
-> 本文与截图对应 **0.6.8 源码**，截图使用虚构统计与状态。可下载版本以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准；旧版请按对应发行说明安装。
+> 本文与截图对应 **0.6.9 源码**，截图使用虚构统计与状态。可下载版本以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准；旧版请按对应发行说明安装。
 
 ## 本次源码更新
 
 - **审核模型设置。** 新配置默认使用 Codex Reviewer（`codex-auto-review`），思考强度为 `low`。在「偏好设置」中可选择 Codex Reviewer、ChatGPT 6.0 Luna 或自定义模型，并设置 `low`、`medium`、`high`、`xhigh` 或 `max`。切换从下一次审核生效。升级保留已保存的设置，删除当前选中的自定义模型会恢复 Codex Reviewer / low。
-- **递归删除保护。** 默认启用「PWS误删保护」，在模型审核前拦截识别出的高危递归删除请求，例如以盘符根目录或共享根目录为目标的请求。开关位于「偏好设置」。
+- **递归删除保护。** 默认启用「PWS误删保护」，在模型审核前拦截识别出的跨 Shell 递归删除（含 CMD `del` / `erase /s`）、动态路径、盘符 / 共享根目录及其直属 `*` / `*.*` 目标。开关位于「偏好设置」。
 - **更新进度。** 面板显示当前更新步骤，重启后仍可查看结果，包括失败原因与回滚状态。
-- **Portable 路径兼容。** 在 Windows PowerShell 中连接或迁移时，读取服务状态会正确保留路径中的中文字符。
+- **Portable 路径兼容。** 在 Windows PowerShell 中连接或迁移时，读取服务状态会正确保留路径中的中文字符；状态查询卡死时会在 30 秒后终止并给出明确错误。
+- **原生会话管理。** `ag-guardian-v5` 协议管理审核会话复用与轮换，绑定所选模型和思考强度。完整内容见 [0.6.9 发布说明](docs/release-0.6.9.md)。
 
 ## 快速开始
 
@@ -37,7 +38,7 @@ Antigravity 发起工具请求，Guardian 结合用户指令与项目规则进�
 2. 下载发行 ZIP，**完整解压到可写文件夹**。退出 Antigravity，打开 `GravityGuardian.exe`。
 3. Portable 点击 **「连接 / 修复连接」**；Standalone / Lite 点击 **「安装 / 修复插件」**。完成后重新打开 Antigravity。
 
-0.6.8 提供三种包型，使用相同的审核内核：
+0.6.9 提供三种包型，使用相同的审核内核：
 
 | 包型 | 如何选择 |
 | --- | --- |

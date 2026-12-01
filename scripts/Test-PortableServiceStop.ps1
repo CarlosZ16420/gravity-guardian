@@ -37,4 +37,35 @@ $portableStopQueryFailure=$true
 try { Stop-PortableService $portableStopLayout; throw 'Expected process-query refusal' }
 catch { if ($_.Exception.Message -notlike '*Injected process query failure*') { throw } }
 Write-Host 'PASS Windows PowerShell native stderr reaches stopped-process confirmation; live or unknown processes abort switching'
+$portableStatusRuntime=Join-Path $portableStopFixture 'status-timeout.exe'
+Add-Type -OutputAssembly $portableStatusRuntime -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+public static class PortableStatusTimeoutFixture {
+    public static void Main(string[] args) {
+        File.WriteAllText(args[0], Process.GetCurrentProcess().Id.ToString());
+        Thread.Sleep(60000);
+    }
+}
+'@
+$portableStatusPidFile=Join-Path $portableStopFixture 'status-timeout.pid'
+$portableStatusWatch=[Diagnostics.Stopwatch]::StartNew()
+try {
+    try { Read-PortableServiceStatus $portableStatusRuntime $portableStatusPidFile $portableStopLayout.config; throw 'Expected status timeout' }
+    catch { if ($_.Exception.Message -notlike '*status query timed out*') { throw } }
+    if ($portableStatusWatch.Elapsed.TotalSeconds -gt 45) { throw 'Status timeout exceeded its bounded wait' }
+    $portableStatusPid=[int][IO.File]::ReadAllText($portableStatusPidFile)
+    $portableStatusProcess=Get-Process -Id $portableStatusPid -ErrorAction SilentlyContinue
+    if ($portableStatusProcess) {
+        try { if (!$portableStatusProcess.WaitForExit(5000)) { throw 'Timed-out status process was left running' } }
+        finally { $portableStatusProcess.Dispose() }
+    }
+} finally {
+    if (Test-Path -LiteralPath $portableStatusPidFile) {
+        Stop-Process -Id ([int][IO.File]::ReadAllText($portableStatusPidFile)) -ErrorAction SilentlyContinue
+    }
+}
+Write-Host 'PASS stalled portable status query times out and terminates its child process'
 $global:LASTEXITCODE=0

@@ -49,7 +49,15 @@ public static class DestructiveCommandGuardTests
         @"cmd /c @Z:\fake\rmdir.exe/s/q Z:\obsolete",
         @"cmd /c Z:rmdir.exe /s/q Z:\obsolete",
         @"cmd /c ""@Z:\fake\rd.exe"" /s/q ""Z:\obsolete""",
-        @"cmd /c rd /s Z:\obsolete -WhatIf:$true"
+        @"cmd /c rd /s Z:\obsolete -WhatIf:$true",
+        """
+        cmd /c del /s /q \"Z:\FakeLab\project\"
+        """,
+        @"cmd /c erase /s /q Z:\*.*",
+        @"cmd /c del/s/q Z:\FakeLab\project",
+        @"cmd /c ERASE/S/Q Z:\FakeLab\project",
+        @"cmd /c del /s/q Z:\FakeLab\project",
+        @"cmd /c echo ready && erase /S Z:\FakeLab\project"
     ];
     private static readonly string[] RootCommands = [
         """
@@ -126,7 +134,17 @@ public static class DestructiveCommandGuardTests
         @"Remove-Item -r -Path 'Z:\ok', 'Z:\'",
         @"Remove-Item -r 'Z:\ok', 'Z:\'",
         @"Remove-Item -r -LiteralPath:'Z:\ok', 'Z:\'",
-        @"Remove-Item <# harmless #> -r Z:\"
+        @"Remove-Item <# harmless #> -r Z:\",
+        @"Remove-Item -Recurse Z:\*",
+        @"Remove-Item -Recurse Z:\*.*",
+        @"Remove-Item -Recurse \\?\Z:\*",
+        @"Remove-Item -Recurse \\?\Z:\*.*",
+        @"Remove-Item -Recurse \\server\share\*",
+        @"Remove-Item -Recurse \\server\share\*.*",
+        @"Remove-Item -Recurse \\?\UNC\server\share\*",
+        @"Remove-Item -Recurse \*",
+        @"Remove-Item -Recurse \*.*",
+        @"Remove-Item -Recurse Z:/a/../*"
     ];
     private static readonly string[] DynamicCommands = [
         """
@@ -231,7 +249,18 @@ public static class DestructiveCommandGuardTests
         @"cmd /c echo rd/s/q Z:\obsolete",
         @"cmd /c ""echo hi"" && ""echo rd /s /q Z:\obsolete""",
         @"cmd /c rd /q Z:\s",
-        @"cmd /c rd /q Z:/s"
+        @"cmd /c rd /q Z:/s",
+        @"cmd /c del /q Z:\FakeLab\project",
+        @"cmd /c erase /q Z:\*.*",
+        @"cmd /c del/q Z:\FakeLab\project",
+        @"cmd /c del /q Z:\s",
+        @"cmd /c echo del /s Z:\FakeLab\project",
+        @"Remove-Item -Recurse Z:\proj\*",
+        @"Remove-Item -Recurse Z:\proj\*.*",
+        @"Remove-Item -Recurse \\server\share\proj\*",
+        @"Remove-Item -Recurse \\?\Z:\proj\*",
+        @"Remove-Item -Recurse Z:*",
+        @"Remove-Item -Recurse Z:\* -WhatIf"
     ];
 
     private static ReviewInput Input(string command) => new("fuse-id", "fuse-hash", "fuse-conversation", "run_command", @"Z:\FakeLab",

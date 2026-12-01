@@ -83,7 +83,10 @@ function Read-PortableServiceStatus([string]$Runtime, [string]$Assembly, [string
     try {
         $output = $process.StandardOutput.ReadToEndAsync()
         $errors = $process.StandardError.ReadToEndAsync()
-        $process.WaitForExit()
+        if (!$process.WaitForExit(30000)) {
+            try { $process.Kill() } catch {}
+            throw 'Approval service status query timed out after 30 seconds'
+        }
         @{
             exitCode = $process.ExitCode
             output = $output.GetAwaiter().GetResult()

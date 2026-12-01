@@ -8,7 +8,7 @@
 A tool approval assistant for Antigravity on Windows.<br>
 Built-in Codex Native Guardian reviews requests, explains decisions, and tracks usage.
 
-![Source version](https://img.shields.io/badge/source-0.6.8-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.9-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -20,16 +20,17 @@ Built-in Codex Native Guardian reviews requests, explains decisions, and tracks 
 
 Guardian reviews Antigravity tool requests using your instructions and project rules. Antigravity then executes approved actions while enforcing its native permission controls. **No separate Codex CLI installation is needed to run the plugin.**
 
-> This guide describes the **0.6.8 source**. Available downloads are listed in [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest); follow the matching release instructions for older versions.
+> This guide describes the **0.6.9 source**. Available downloads are listed in [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest); follow the matching release instructions for older versions.
 
 The panel UI is currently in Simplified Chinese. Button and menu names below are English translations of the labels shown in the app. [View the approval overview screenshot](assets/readme/panel-showcase.zh-CN.png) (Simplified Chinese UI; sample statistics and status).
 
 ## Latest source changes
 
 - **Reviewer preferences.** New configurations use Codex Reviewer (`codex-auto-review`) with `low` reasoning effort. In **Preferences**, choose Codex Reviewer, ChatGPT 6.0 Luna, or a custom model, and set the effort to `low`, `medium`, `high`, `xhigh`, or `max`. The next review uses the new selection. Upgrades preserve saved settings. Removing the selected custom model restores Codex Reviewer / low.
-- **Recursive deletion protection.** A local safeguard enabled by default blocks recognized high-risk recursive deletion requests before model review, including requests targeting a drive or share root. The switch is in **Preferences**.
+- **Recursive deletion protection.** PWS deletion protection is enabled by default. It blocks recognized cross-shell recursive deletion (including CMD `del` / `erase /s`), dynamic targets, and drive or share roots including their direct `*` / `*.*` targets before model review. The switch is in **Preferences**.
 - **Update progress.** The panel shows the current update step and keeps the outcome available after it restarts, including failures and rollbacks.
-- **Portable paths.** Service status reads preserve Chinese characters in paths when connecting or migrating through Windows PowerShell.
+- **Portable paths.** Service status reads preserve Chinese characters in paths when connecting or migrating through Windows PowerShell. Stalled status queries terminate after 30 seconds with a clear error.
+- **Native sessions.** The `ag-guardian-v5` protocol manages review session reuse and rotation with the selected model and reasoning effort. See the [0.6.9 release notes](docs/release-0.6.9.md).
 
 ## Quick start
 
@@ -37,7 +38,7 @@ The panel UI is currently in Simplified Chinese. Button and menu names below are
 2. Download a release ZIP and **fully extract it to a writable folder**. Exit Antigravity, then open `GravityGuardian.exe`.
 3. In Portable, choose **Connect / Repair Connection**. In Standalone or Lite, choose **Install / Repair Plugin**. Reopen Antigravity when setup is complete.
 
-Version 0.6.8 supports three editions with the same review engine:
+Version 0.6.9 supports three editions with the same review engine:
 
 | Edition | How to choose |
 | --- | --- |
