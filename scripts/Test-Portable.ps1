@@ -53,7 +53,17 @@ try {
     $customPrice=Read-PortableJson (Join-Path $taskRegistration 'pricing.json')
     $customPrice.multiplier=1.25
     Write-PortableJson (Join-Path $taskRegistration 'pricing.json') $customPrice
-    & $taskWindowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $install -GeminiRoot $taskGemini -AntigravityPath $env:ComSpec | Out-Host
+    # A UTF-8 console hides the regression when PowerShell reads the service status.
+    $connect = @"
+`$ErrorActionPreference = 'Stop'
+`$previousEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(936)
+    & '$($install.Replace("'", "''"))' -GeminiRoot '$($taskGemini.Replace("'", "''"))' -AntigravityPath `$env:ComSpec
+} finally { [Console]::OutputEncoding = `$previousEncoding }
+"@
+    $encodedConnect = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($connect))
+    & $taskWindowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encodedConnect | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Portable connection or migration failed' }
     if ((Get-FileHash -LiteralPath (Join-Path $taskLayout.data 'logs/2026-11-01.000.jsonl')).Hash -cne $logHash) { throw 'Migrated approval log changed' }
     if (Test-Path -LiteralPath (Join-Path $taskRegistration 'runtime')) { throw 'Portable registration copied program files' }

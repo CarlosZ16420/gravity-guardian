@@ -68,9 +68,34 @@ function Assert-PortableHostStopped([string]$AntigravityPath = '', [string]$Conf
     }
 }
 
+function Read-PortableServiceStatus([string]$Runtime, [string]$Assembly, [string]$ConfigPath) {
+    # The service writes UTF-8, even when Windows PowerShell uses a legacy code page.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Runtime
+    $start.Arguments = '"' + $Assembly + '" status --config "' + $ConfigPath + '"'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        @{
+            exitCode = $process.ExitCode
+            output = $output.GetAwaiter().GetResult()
+            errors = $errors.GetAwaiter().GetResult()
+        }
+    } finally { $process.Dispose() }
+}
+
 function Invoke-PortableCore($Layout, [string]$Command, [string]$ConfigPath = '', [switch]$Quiet) {
     if (!$ConfigPath) { $ConfigPath = $Layout.config }
     $runtime = Resolve-ApprovalRuntime $Layout.app -Installed
+    $assembly = Join-Path $Layout.app 'scripts/gravity-guardian.dll'
     if ($Command -eq 'ensure') {
         # A detached host inherits stdout handles. Capture startup to files, not a PS pipe
         # whose EOF would otherwise wait for the long-lived host to exit.
@@ -80,7 +105,7 @@ function Invoke-PortableCore($Layout, [string]$Command, [string]$ConfigPath = ''
         $id=[Guid]::NewGuid().ToString('N').Substring(0,8)
         $output=Join-Path $logs ($id+'.stdout.log')
         $errors=Join-Path $logs ($id+'.stderr.log')
-        $arguments=@(('"'+(Join-Path $Layout.app 'scripts/gravity-guardian.dll')+'"'),'ensure','--config',('"'+$ConfigPath+'"'))
+        $arguments=@(('"'+$assembly+'"'),'ensure','--config',('"'+$ConfigPath+'"'))
         $startup=Start-Process -FilePath $runtime -ArgumentList $arguments -WorkingDirectory $Layout.app -WindowStyle Hidden -RedirectStandardOutput $output -RedirectStandardError $errors -PassThru
         try {
             if (!$startup.WaitForExit(30000)) { $startup.Kill(); throw 'Approval service startup timed out' }
@@ -88,8 +113,17 @@ function Invoke-PortableCore($Layout, [string]$Command, [string]$ConfigPath = ''
         } finally { $startup.Dispose() }
         return
     }
-    if ($Quiet) { $result = & $runtime (Join-Path $Layout.app 'scripts/gravity-guardian.dll') $Command --config $ConfigPath 2>$null }
-    else { $result = & $runtime (Join-Path $Layout.app 'scripts/gravity-guardian.dll') $Command --config $ConfigPath }
+    if ($Command -eq 'status') {
+        $query = Read-PortableServiceStatus $runtime $assembly $ConfigPath
+        if ($query.exitCode -ne 0) {
+            $message = 'Approval command failed: status'
+            if (!$Quiet -and $query.errors.Trim()) { $message += [Environment]::NewLine + $query.errors.Trim() }
+            throw $message
+        }
+        return $query.output
+    }
+    if ($Quiet) { $result = & $runtime $assembly $Command --config $ConfigPath 2>$null }
+    else { $result = & $runtime $assembly $Command --config $ConfigPath }
     if ($LASTEXITCODE -ne 0) { throw ('Approval command failed: ' + $Command) }
     return $result
 }
@@ -101,15 +135,8 @@ function Stop-PortableService($Layout) {
     $runtime = Resolve-ApprovalRuntime $Layout.app -Installed
     $assembly = Join-Path $Layout.app 'scripts/gravity-guardian.dll'
     $status = $null
-    $query = & {
-        # Windows PowerShell 5.1 turns redirected native stderr into error records.
-        # A missing pipe is expected here; let the process check below decide safety.
-        $ErrorActionPreference = 'Continue'
-        $raw = & $runtime $assembly status --config $Layout.config 2>$null
-        @{ exitCode=$LASTEXITCODE; output=$raw }
-    }
-    $statusRaw = $query.output
-    if ($query.exitCode -ne 0 -or !$statusRaw) {
+    $query = Read-PortableServiceStatus $runtime $assembly $Layout.config
+    if ($query.exitCode -ne 0 -or !$query.output) {
         # A stopped host has no pipe and status exits nonzero. Confirm using this exact
         # runtime, assembly and configuration; a failed query must abort the switch.
         Start-Sleep -Milliseconds 2200
@@ -121,7 +148,7 @@ function Stop-PortableService($Layout) {
         if ($matching.Count) { throw 'Cannot confirm approval service state; switching was stopped' }
         return
     }
-    $status = ($statusRaw -join [Environment]::NewLine) | ConvertFrom-Json
+    $status = $query.output | ConvertFrom-Json
     if ($status.status -notin @('running','stopped')) { throw 'Unknown approval service state; switching was stopped' }
     if ($status.status -eq 'running' -and !$status.pid) { throw 'Approval service did not report its process; switching was stopped' }
     if ($status -and $status.pid) {

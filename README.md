@@ -29,6 +29,7 @@ The panel UI is currently in Simplified Chinese. Button and menu names below are
 - **Reviewer preferences.** New configurations use Codex Reviewer (`codex-auto-review`) with `low` reasoning effort. In **Preferences**, choose Codex Reviewer, ChatGPT 6.0 Luna, or a custom model, and set the effort to `low`, `medium`, `high`, `xhigh`, or `max`. The next review uses the new selection. Upgrades preserve saved settings. Removing the selected custom model restores Codex Reviewer / low.
 - **Recursive deletion protection.** A local safeguard enabled by default blocks recognized high-risk recursive deletion requests before model review, including requests targeting a drive or share root. The switch is in **Preferences**.
 - **Update progress.** The panel shows the current update step and keeps the outcome available after it restarts, including failures and rollbacks.
+- **Portable paths.** Service status reads preserve Chinese characters in paths when connecting or migrating through Windows PowerShell.
 
 ## Quick start
 

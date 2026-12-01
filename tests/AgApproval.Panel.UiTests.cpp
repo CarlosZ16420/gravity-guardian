@@ -448,7 +448,7 @@ int wmain(int argc, wchar_t** argv) {
           "protected-path and destructive-fuse checkboxes fit cleanly between log actions and autostart");
     check(RuntimeState{}.enableDestructiveCommandFuse, "destructive fuse defaults to enabled");
     GetWindowTextW(g_app.chkDestructiveFuse, name, static_cast<int>(std::size(name)));
-    check(std::wstring(name) == L"高危递归删除保险丝", "destructive fuse has a concise settings label");
+    check(std::wstring(name) == L"PWS误删保护", "destructive fuse has a concise settings label");
     {
         const auto saved = g_app.state;
         auto deliver = [&](WorkResult result) {

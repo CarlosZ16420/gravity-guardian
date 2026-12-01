@@ -1788,7 +1788,7 @@ void ReadDestructiveFuseResult(const CommandResult& cr, WorkResult& res) {
     res.ok = saved && !res.destructiveFuseSyncFailed;
     if (res.destructiveFuseSyncFailed)
         res.message = L"配置已保存，但未能实时同步到运行中的服务，请稍后重试或重启服务";
-    else if (!res.ok) res.message = L"切换高危递归删除保险丝失败: " + Utf8ToWide(cr.stderrUtf8);
+    else if (!res.ok) res.message = L"切换PWS误删保护失败: " + Utf8ToWide(cr.stderrUtf8);
 }
 
 bool TakeDestructiveFuseRefresh() {
@@ -2263,7 +2263,7 @@ void CreateChildControls(HWND hwnd) {
     g_app.btnOpenLogs = button(L"打开日志", ID_BTN_OPEN_LOGS);
     g_app.btnCompactLogs = button(L"压缩清理", ID_BTN_COMPACT_LOGS);
     g_app.chkProtectedDelegation = button(L"受保护目录交由插件审核", ID_CHK_PROTECTED_DELEGATION);
-    g_app.chkDestructiveFuse = button(L"高危递归删除保险丝", ID_CHK_DESTRUCTIVE_FUSE);
+    g_app.chkDestructiveFuse = button(L"PWS误删保护", ID_CHK_DESTRUCTIVE_FUSE);
     g_app.chkAutostart = button(L"开机自启 · 收回托盘", ID_CHK_AUTOSTART);
     g_app.chkAutoUpdate = button(L"启动时自动更新", ID_CHK_AUTO_UPDATE);
     g_app.lblVersionInfo = label(L"");
