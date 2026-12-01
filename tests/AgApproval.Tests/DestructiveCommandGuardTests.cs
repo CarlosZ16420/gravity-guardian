@@ -376,8 +376,11 @@ public static class DestructiveCommandGuardTests
                 }
                 bool rejected = false;
                 try { await AgApproval.Program.RequestAsync(settings, new { operation = "set_destructive_fuse", enabled = "bad" }, TimeSpan.FromSeconds(2)); }
-                catch (EndOfStreamException) { rejected = true; }
+                // Windows may report EOF or a broken pipe when the host rejects the frame.
+                catch (IOException) { rejected = true; }
                 Check(rejected && settings.EnableDestructiveCommandFuse, "malformed IPC mutated switch or was accepted");
+                status = JsonNode.Parse(await AgApproval.Program.RequestAsync(settings, new { operation = "status" }, TimeSpan.FromSeconds(2)))!;
+                Check(status["enableDestructiveCommandFuse"]!.GetValue<bool>(), "host did not remain healthy after malformed IPC");
             }
             finally
             {
