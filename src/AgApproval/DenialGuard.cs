@@ -60,6 +60,7 @@ public sealed class DenialGuard : IAsyncDisposable
     public string? RecordedReason(ReviewInput input)=>state.DenialReason;
     public bool IsEscalated(ReviewInput input)=>state.EscalationRationale!=null;
     public string? RecordedEscalationRisk=>state.EscalationRisk;
+    public string RecordedEscalationUserAuthorization=>state.EscalationUserAuthorization;
     public string? RecordedEscalationRationale=>state.EscalationRationale;
     public string? RecordedEscalationDenialReason=>state.EscalationDenialReason;
     public bool HasPending=>state.PendingRequest!=null;
@@ -94,6 +95,7 @@ public sealed class DenialGuard : IAsyncDisposable
         {
             state.DenialReason=null;
             state.EscalationRisk=policyResult.Risk??finalResult.Risk??"high";
+            state.EscalationUserAuthorization=policyResult.UserAuthorization??finalResult.UserAuthorization??"high";
             state.EscalationRationale=policyResult.Rationale??finalResult.Rationale??finalResult.Reason;
             state.EscalationDenialReason=policyResult.Reason;
             state.LastOutcome="escalated";
@@ -134,6 +136,7 @@ public sealed class DenialGuard : IAsyncDisposable
         public string? LastOutcome{get;set;}
         public string? DenialReason{get;set;}
         public string? EscalationRisk{get;set;}
+        public string EscalationUserAuthorization{get;set;}="high";
         public string? EscalationRationale{get;set;}
         public string? EscalationDenialReason{get;set;}
     }

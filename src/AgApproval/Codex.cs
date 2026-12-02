@@ -14,6 +14,9 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
 {
     private readonly SemaphoreSlim serial = new(1);
     private int waiting;
+    internal static bool ShouldEscalateAuthorizedDenial(Settings settings, GateResponse result) =>
+        result.Decision == "deny" && settings.EscalateAuthorizedDenials && result.UserAuthorization is ("high" or "medium");
+
     public async Task<GateResponse> ReviewAsync(JsonNode payload, CancellationToken ct)
     {
         var selection=settings.Selection;
@@ -108,7 +111,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
                 if(guard.IsBlocked(modelInput))result=GateResponse.Repeated(id,actionHash,guard.RecordedReason(modelInput)??"Recorded policy denial");
                 else if(guard.IsEscalated(modelInput))
                     result=settings.EscalateAuthorizedDenials
-                        ?GateResponse.AuthorizedDenial(id,actionHash,guard.RecordedEscalationRisk??"high",guard.RecordedEscalationRationale??"Recorded authorized denial")
+                        ?GateResponse.AuthorizedDenial(id,actionHash,guard.RecordedEscalationRisk??"high",guard.RecordedEscalationRationale??"Recorded authorized denial",guard.RecordedEscalationUserAuthorization)
                         :GateResponse.Repeated(id,actionHash,guard.RecordedEscalationDenialReason??guard.RecordedEscalationRationale??"Recorded policy denial");
                 else
                 {
@@ -119,8 +122,8 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
                     assessmentReadyMs = watch.ElapsedMilliseconds;reviewerMs=assessmentReadyMs-reviewerStartedMs;
                     phase = "assessment";
                     result = policy.Apply(assessmentText, id, actionHash);policyResult=result;
-                    if(result.Decision=="deny"&&settings.EscalateAuthorizedDenials&&result.UserAuthorization=="high")
-                        result=GateResponse.AuthorizedDenial(id,actionHash,result.Risk??"high",result.Rationale??result.Reason);
+                    if(ShouldEscalateAuthorizedDenial(settings,result))
+                        result=GateResponse.AuthorizedDenial(id,actionHash,result.Risk??"high",result.Rationale??result.Reason,result.UserAuthorization!);
                     phase="denial_guard";
                     try
                     {

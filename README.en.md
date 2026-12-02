@@ -60,7 +60,7 @@ Gravity Guardian reviews Antigravity tool requests against your instructions and
 | Feature | Details |
 | --- | --- |
 | **Context-aware reviews** | Evaluates tool requests against your rules and returns decisions and denial reasons to Antigravity. |
-| **Authorized denial fallback** | Denials marked with high user authorization fall back to Antigravity's native confirmation prompt by default. |
+| **Authorized denial fallback** | Denials marked with high or medium user authorization fall back to Antigravity's native confirmation prompt by default at any risk level, including critical. |
 | **Instant takeover toggle** | Pause or resume Guardian anytime from the tray panel to hand control back to native permission rules. |
 | **Usage & cost tracking** | View approvals, token counts, cache hit rate, and estimated cost for today, the past 7 days, or a custom range. |
 | **Centralized controls** | Install/repair, verify Codex credentials, manage logs, delegate protected directories, and apply verified updates. |

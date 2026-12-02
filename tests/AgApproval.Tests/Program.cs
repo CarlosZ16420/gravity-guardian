@@ -76,7 +76,7 @@ if (args.Length == 2 && args[0] == "--replay-denials")
                 assessment = Json.Encode(new { outcome = m.Groups[1].Value, risk_level = m.Groups[2].Value, user_authorization = m.Groups[3].Value, rationale = m.Groups[4].Value });
             }
             var applied = replayPolicy.Apply(assessment, Json.Text(node, "requestId") ?? "replay", Json.Text(node, "actionHash") ?? "hash");
-            if (applied.Decision == "deny" && replaySettings.EscalateAuthorizedDenials && applied.UserAuthorization == "high")
+            if (ReviewGate.ShouldEscalateAuthorizedDenial(replaySettings, applied))
             {
                 escalated++;
                 items.Add(new JsonObject { ["at"] = node?["at"]?.DeepClone(), ["tool"] = node?["tool"]?.DeepClone(), ["risk"] = applied.Risk, ["auth"] = applied.UserAuthorization, ["rationale"] = applied.Rationale });
@@ -776,9 +776,13 @@ await Test("authorized denials escalate to force_ask while lower authorizations 
     foreach (var (risk, auth, expectedDecision, expectedStatus, expectedCode) in new[] {
         ("critical", "high", "force_ask", "escalated", "policy_denied_user_authorized"),
         ("high", "high", "force_ask", "escalated", "policy_denied_user_authorized"),
-        ("high", "medium", "deny", "denied", "policy_denied"),
+        ("critical", "medium", "force_ask", "escalated", "policy_denied_user_authorized"),
+        ("high", "medium", "force_ask", "escalated", "policy_denied_user_authorized"),
+        ("medium", "medium", "force_ask", "escalated", "policy_denied_user_authorized"),
+        ("high", "low", "deny", "denied", "policy_denied"),
+        ("critical", "low", "deny", "denied", "policy_denied"),
         ("critical", "unknown", "deny", "denied", "policy_denied"),
-        ("critical", "low", "deny", "denied", "policy_denied")
+        ("high", "unknown", "deny", "denied", "policy_denied")
     })
     {
         cfg.DataDirectory = Path.Combine(scratch, $"escalate-{risk}-{auth}");
@@ -786,9 +790,13 @@ await Test("authorized denials escalate to force_ask while lower authorizations 
         var gate = new ReviewGate(cfg, policy, new FakeReviewer(_ => Task.FromResult(Json.Encode(new { outcome = "deny", risk_level = risk, user_authorization = auth, rationale = $"test {risk}/{auth}" }))));
         var res = await gate.ReviewAsync(Payload(), default);
         Check(res.Decision == expectedDecision && res.Status == expectedStatus && res.ReasonCode == expectedCode, $"unexpected result for {risk}/{auth}: {Json.Encode(res)}");
+        Check(res.UserAuthorization == auth, $"authorization was not preserved for {risk}/{auth}");
         if (expectedDecision == "force_ask")
         {
+            Check(res.Risk == risk && res.Rationale == $"test {risk}/{auth}", "escalated assessment fields were not preserved");
             Check(res.Reason.Contains(risk, StringComparison.Ordinal) && res.Reason.Contains($"test {risk}/{auth}", StringComparison.Ordinal), "escalated prompt missing risk or rationale");
+            var authorizationBasis = auth == "high" ? "你已明确授权（high）" : "中等用户授权依据（medium）";
+            Check(res.Reason.Contains(authorizationBasis, StringComparison.Ordinal) && res.Reason.Contains("只有你在此确认后才会执行", StringComparison.Ordinal), "escalated prompt missing accurate authorization basis or confirmation requirement");
             Check(!res.Reason.Contains(policy.Rejection, StringComparison.Ordinal), "escalated prompt should not include agent rejection guidance");
         }
     }
@@ -801,23 +809,42 @@ await Test("authorized denials escalate to force_ask while lower authorizations 
     var allowRes = await allowGate.ReviewAsync(Payload(), default);
     Check(allowRes.Decision == "auto_approve" && allowRes.ReasonCode == "policy_allowed", "allow was affected by escalation");
 
-    cfg.DataDirectory = Path.Combine(scratch, "escalate-disabled");
     cfg.EscalateAuthorizedDenials = false;
-    var disabledGate = new ReviewGate(cfg, policy, new FakeReviewer(_ => Task.FromResult("{\"outcome\":\"deny\",\"risk_level\":\"critical\",\"user_authorization\":\"high\",\"rationale\":\"disabled check\"}")));
-    var disabledRes = await disabledGate.ReviewAsync(Payload(), default);
-    Check(disabledRes.Decision == "deny" && disabledRes.ReasonCode == "policy_denied", "disabled toggle did not keep deny");
+    foreach (var auth in new[] { "high", "medium" })
+    {
+        cfg.DataDirectory = Path.Combine(scratch, $"escalate-disabled-{auth}");
+        var disabledGate = new ReviewGate(cfg, policy, new FakeReviewer(_ => Task.FromResult(Json.Encode(new { outcome = "deny", risk_level = "critical", user_authorization = auth, rationale = "disabled check" }))));
+        var disabledRes = await disabledGate.ReviewAsync(Payload(), default);
+        Check(disabledRes.Decision == "deny" && disabledRes.Status == "denied" && disabledRes.ReasonCode == "policy_denied", $"disabled toggle did not keep {auth} deny");
+    }
 
     cfg.DataDirectory = Path.Combine(scratch, "escalate-duplicate");
     cfg.EscalateAuthorizedDenials = true;
     int calls = 0;
-    var dupReviewer = new FakeReviewer(_ => { calls++; return Task.FromResult("{\"outcome\":\"deny\",\"risk_level\":\"critical\",\"user_authorization\":\"high\",\"rationale\":\"token forward\"}"); });
+    var dupReviewer = new FakeReviewer(_ => { calls++; return Task.FromResult("{\"outcome\":\"deny\",\"risk_level\":\"critical\",\"user_authorization\":\"medium\",\"rationale\":\"token forward\"}"); });
     var dupGate = new ReviewGate(cfg, policy, dupReviewer);
     var first = await dupGate.ReviewAsync(Payload(), default);
-    var second = await dupGate.ReviewAsync(Payload(), default);
-    Check(calls == 1 && first.Decision == "force_ask" && second.Decision == "force_ask" && second.ReasonCode == "policy_denied_user_authorized", "duplicate escalated request was re-evaluated or converted to deny");
+    var second = await new ReviewGate(cfg, policy, dupReviewer).ReviewAsync(Payload(), default);
+    Check(calls == 1 && first.Decision == "force_ask" && second.Decision == "force_ask" && second.Status == "escalated" && second.ReasonCode == "policy_denied_user_authorized", "duplicate escalated request was re-evaluated or converted to deny");
+    Check(first.UserAuthorization == "medium" && second.UserAuthorization == "medium" && second.Risk == "critical" && second.Rationale == "token forward", "duplicate escalation did not preserve assessment fields");
+    Check(second.Reason.Contains("中等用户授权依据（medium）", StringComparison.Ordinal) && !second.Reason.Contains(policy.Rejection, StringComparison.Ordinal), "duplicate escalation prompt has incorrect authorization or rejection guidance");
     cfg.EscalateAuthorizedDenials = false;
     var toggledOff = await new ReviewGate(cfg, policy, dupReviewer).ReviewAsync(Payload(), default);
     Check(calls == 1 && toggledOff.Decision == "deny" && toggledOff.ReasonCode == "duplicate_policy_denial", "disabling toggle did not revert duplicate escalation to deny");
+
+    cfg.DataDirectory = Path.Combine(scratch, "escalate-legacy-state");
+    cfg.EscalateAuthorizedDenials = true;
+    int legacyCalls = 0;
+    var legacyReviewer = new FakeReviewer(_ => { legacyCalls++; return Task.FromResult("{\"outcome\":\"deny\",\"risk_level\":\"critical\",\"user_authorization\":\"high\",\"rationale\":\"legacy authorized denial\"}"); });
+    await new ReviewGate(cfg, policy, legacyReviewer).ReviewAsync(Payload(), default);
+    var legacyStatePath = Directory.GetFiles(Path.Combine(cfg.DataDirectory, "denial-guard", DenialGuard.Version), "*.json").Single();
+    var legacyState = JsonNode.Parse(await File.ReadAllTextAsync(legacyStatePath))!.AsObject();
+    Check(legacyState.Remove("escalationUserAuthorization"), "new denial state did not persist authorization");
+    await File.WriteAllTextAsync(legacyStatePath, legacyState.ToJsonString());
+    var legacyRes = await new ReviewGate(cfg, policy, legacyReviewer).ReviewAsync(Payload(), default);
+    Check(legacyCalls == 1 && legacyRes.Decision == "force_ask" && legacyRes.Status == "escalated" && legacyRes.ReasonCode == "policy_denied_user_authorized", "legacy escalated state failed to replay without reviewer invocation");
+    Check(legacyRes.UserAuthorization == "high" && legacyRes.Risk == "critical" && legacyRes.Rationale == "legacy authorized denial", "legacy state did not default authorization to high or preserve assessment");
+    Check(legacyRes.Reason.Contains("你已明确授权（high）", StringComparison.Ordinal) && !legacyRes.Reason.Contains(policy.Rejection, StringComparison.Ordinal), "legacy escalation prompt has incorrect authorization or rejection guidance");
 
     cfg.DataDirectory = Path.Combine(scratch, "escalate-revoked");
     cfg.EscalateAuthorizedDenials = true;
