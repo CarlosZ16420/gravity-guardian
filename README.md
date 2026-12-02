@@ -7,7 +7,7 @@
 
 A Windows tool-approval assistant for Antigravity, powered by built-in Codex Native Guardian.
 
-![Source version](https://img.shields.io/badge/source-0.6.9-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.10-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -19,7 +19,7 @@ A Windows tool-approval assistant for Antigravity, powered by built-in Codex Nat
 
 Gravity Guardian reviews Antigravity tool requests against your instructions and project rules, then returns decisions to Antigravity while keeping its native permission controls. **No separate Codex CLI installation is needed.**
 
-> Matches the **0.6.9 source**. Grab prebuilt releases from [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest). The panel UI and linked docs are currently in 中文.
+> Matches the **0.6.10 source**. Grab prebuilt releases from [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest). The panel UI and linked docs are currently in 中文.
 
 <details>
 <summary>Panel screenshots (中文 UI, sample data)</summary>
@@ -31,6 +31,7 @@ Gravity Guardian reviews Antigravity tool requests against your instructions and
 
 ## What's New
 
+- **Native confirmation after authorized denials.** v0.6.10 extends the default confirmation prompt to model denials with medium user authorization and preserves the assessed authorization level when an identical request repeats. [v0.6.10 release notes](docs/release-0.6.10.md) (中文).
 - **Live model & effort switching.** New installs default to `Codex Reviewer` (`codex-auto-review` / `low`). Switch between `Codex Reviewer`, `ChatGPT 6.0 Luna`, or custom models and set reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) in **Preferences**—takes effect on the next review. Upgrades keep saved settings; removing the active custom model restores default.
 - **PWS deletion protection (on by default).** A local C# preflight (`<1 ms`, `0` tokens) blocks cross-shell recursive deletes (including `cmd /c rd`, `rmdir`, `del`, `erase /s`), unresolved dynamic paths, and drive or share roots (including direct `*` / `*.*`) before calling any model, with zero false positives on normal commands. Toggle anytime in **Preferences**.
 - **Update progress.** Displays live update steps and keeps the final outcome (including failures and rollbacks) visible after restart.

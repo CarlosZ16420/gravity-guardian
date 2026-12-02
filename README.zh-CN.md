@@ -7,7 +7,7 @@
 
 Windows 上的 Antigravity 工具审批助手，内置 Codex Native Guardian。
 
-![Source version](https://img.shields.io/badge/source-0.6.9-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.10-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -21,10 +21,11 @@ Antigravity 发起工具请求后，Guardian 结合你的指令与项目规则�
 
 [![审批总览：接管开关、用量、缓存命中率和估算费用，数据为演示值](assets/readme/panel-showcase.zh-CN.png)](assets/readme/panel-showcase.zh-CN.png)
 
-> 对应 **0.6.9 源码**，界面截图为演示数据。安装包以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准。
+> 对应 **0.6.10 源码**，界面截图为演示数据。安装包以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准。
 
 ## 本次更新
 
+- **已授权拒绝转原生人工确认**。0.6.10 将默认人工确认扩展到模型拒绝的中等授权请求，同一请求重试时保留原始授权级别。[0.6.10 发布说明](docs/release-0.6.10.md)
 - **审核模型与思考强度即时切换**：新配置默认 `Codex Reviewer`（`codex-auto-review / low`）。在「偏好设置」可选择 `Codex Reviewer`、`ChatGPT 6.0 Luna` 或自定义模型，并调整 `low / medium / high / xhigh / max` 思考强度，下一次审核生效；升级保留已有设置，删除当前自定义模型会恢复默认。
 - **PWS 误删保护（默认开启）**：纯 C# 本地预检（`<1 ms`、0 Token、不调用模型），在模型审核前拦截跨 Shell 递归删除（含 CMD `rd`、`rmdir`、`del`、`erase /s` 及紧贴写法）、未展开动态路径递归删除、盘符 / 共享根目录及其直属 `* / *.*` 目标，正常命令零误伤。开关位于「偏好设置 → PWS误删保护」。
 - **更新进度与结果保留**：面板实时显示更新步骤，重启后保留结果（含失败原因与回滚状态）。
