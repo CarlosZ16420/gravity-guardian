@@ -199,6 +199,7 @@ $taskApproval = @{
     escalateAuthorizedDenials = $true
     delegateProtectedPaths = $true
     enableDestructiveCommandFuse = $true
+    unattendedMode = $false
     enableDetailedLogs = [bool]$EnableDetailedLogs; maxLogSegmentBytes = 16777216
 }
 

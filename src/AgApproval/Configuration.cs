@@ -65,6 +65,10 @@ public sealed class Settings
     public bool DelegateProtectedPaths { get => delegateProtectedPaths; set => delegateProtectedPaths = value; }
     private volatile bool enableDestructiveCommandFuse = true;
     public bool EnableDestructiveCommandFuse { get => enableDestructiveCommandFuse; set => enableDestructiveCommandFuse = value; }
+    private volatile bool unattendedMode;
+    public bool UnattendedMode { get => unattendedMode; set => unattendedMode = value; }
+    internal object PublicationLock { get; } = new();
+    internal List<Task> PendingReviewPublications { get; } = [];
     public string NativeStateLogPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"Antigravity","logs","main.log");
     public int NativeStateTimeoutMilliseconds { get; set; } = 4000;
     public int MaxNativeHistoryBytes { get; set; } = 8388608;
@@ -185,6 +189,33 @@ public sealed record GateResponse(string Decision, string Reason, string Status,
     public string? Risk { get; init; }
     public string? UserAuthorization { get; init; }
     public string? Rationale { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? OriginalDecision { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? OriginalReasonCode { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public GateResponse? NativeApprovalHandoff { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? DecisionSource { get; init; }
+    public static GateResponse UnattendedDenial(GateResponse original)
+    {
+        if (original.Decision is not ("force_ask" or "ask")) return original;
+        const string directive = "Unattended mode is enabled: the user is currently unavailable to provide manual approval, so this action was automatically denied and not executed. Do not retry this action, do not attempt to achieve the same effect via workarounds or indirect execution, and do not wait for immediate approval. Skip this blocked operation for now and continue with any other independent parts of the task that do not depend on it. If no other useful progress can be made because all remaining work depends on this blocked step, pause work, report what has been completed, and clearly state the exact operation awaiting human approval when the user returns.";
+        bool authorizedDenial = original.ReasonCode == "policy_denied_user_authorized";
+        var risk = string.IsNullOrWhiteSpace(original.Risk) ? "high" : original.Risk;
+        var auth = string.IsNullOrWhiteSpace(original.UserAuthorization) ? "unknown" : original.UserAuthorization;
+        var rationale = string.IsNullOrWhiteSpace(original.Rationale) ? "Policy denied this action." : original.Rationale;
+        var context = authorizedDenial
+            ? $" Original review context: automatic review denied this action (risk: {risk}, authorization: {auth}) and would normally require human confirmation. Rationale: {rationale}"
+            : original.ReasonCode == "native_plan_approval"
+                ? " Original review context: exiting plan mode requires native human approval of the plan."
+                : original.ReasonCode == "native_ask_rule"
+                    ? $" Original review context: native permission Ask rules require human approval. {original.Reason}"
+                    : $" Original review context (reasonCode: {original.ReasonCode}): {original.Reason}";
+        return original with { Decision = "deny", Status = authorizedDenial || original.ReasonCode is "native_ask_rule" or "native_plan_approval" ? "denied" : original.Status,
+            ReasonCode = "unattended_human_handoff_denied", Reason = directive + context,
+            OriginalDecision = original.Decision, OriginalReasonCode = original.ReasonCode };
+    }
     public object HookOutput => new { decision = Decision, reason = Reason };
     public static GateResponse Delegate(string id,string hash,ReviewRoute route) =>
         new("allow", $"Native permission rules decide this operation ({ReviewRoute.Version}/{route.RuleId}). No additional permissions were granted by this hook.", "delegated",id,hash){ReasonCode="native_delegation"};

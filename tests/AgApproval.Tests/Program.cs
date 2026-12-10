@@ -142,6 +142,7 @@ async Task Test(string name, Func<Task> body)
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
 await ReviewerSettingsTests.RunAsync(Test);
 await DestructiveCommandGuardTests.RunAsync(settings, scratch, Payload, Test);
+await UnattendedModeTests.RunAsync(settings, scratch, Payload, Test);
 if(args.Contains("--test-native-only")){await NativeGuardianTests.RunAsync(settings,policy,Test);Console.WriteLine($"{passed} native tests passed.");return 0;}
 if(args.Contains("--test-audit-only")){await AuditRegressionTests.RunAsync(scratch,settings,await ReviewContext.BuildAsync(Payload(),settings,default),Test);Console.WriteLine($"{passed} audit tests passed.");return 0;}
 
@@ -172,7 +173,8 @@ await Test("native routing honors mode, disable switch and task ownership bounda
     var config=Path.Combine(settings.AntigravityConfigDirectory,"config.json");var saved=await File.ReadAllTextAsync(config);
     try{
         var node=JsonNode.Parse(saved)!;node["userSettings"]!["enableTerminalSandbox"]=false;await File.WriteAllTextAsync(config,node.ToJsonString());
-        Check((await Route(payload)).Route=="model","routing trusted disabled sandbox");
+        Check((await Route(ToolPayload("read_file",new{Path=sourceFile}))).Route=="model","read routing trusted disabled sandbox");
+        Check((await Route(payload)).Route=="native","conversation status unnecessarily required a terminal sandbox");
     }finally{await File.WriteAllTextAsync(config,saved);}
 });
 await Test("sensitive, external and ambiguous file reads stay with the model",async()=>{
@@ -235,6 +237,92 @@ await Test("native status queries do not queue behind model work",async()=>{
         var winner=await Task.WhenAny(native,Task.Delay(1000));
         Check(winner==native&&(await native).Decision=="allow","native status was blocked by the model queue");
     }finally{release.SetResult();await model;}
+});
+
+foreach(var sandbox in new[]{true,false})
+await Test("Auto conversation routing skips the model with sandbox="+sandbox,async()=>{
+    var cfg=System.Text.Json.JsonSerializer.Deserialize<Settings>(Json.Encode(settings),Json.Options)!;
+    cfg.EnableNativeState=false;cfg.DelegateProtectedPaths=false;
+    cfg.DataDirectory=Path.Combine(scratch,"auto-routing-"+sandbox);
+    cfg.AntigravityConfigDirectory=Path.Combine(cfg.DataDirectory,"config");
+    Directory.CreateDirectory(cfg.AntigravityConfigDirectory);
+    await File.WriteAllTextAsync(Path.Combine(cfg.AntigravityConfigDirectory,"config.json"),Json.Encode(new{
+        userSettings=new{permissionPreset="AGENT_PERMISSION_PRESET_AUTO",enableTerminalSandbox=sandbox}}));
+    var gate=new ReviewGate(cfg,policy,new FakeReviewer(_=>throw new Exception("Auto conversation operation invoked model")));
+    var safe=new[]{
+        ToolPayload("update_focus",new{focus="Inspect routing"}),
+        ToolPayload("update_steps",new{steps=new[]{new{title="Inspect",status="in_progress"}}}),
+        ToolPayload("ask_question",new{questions=new[]{new{question="Which scope?",options=new[]{"One","Two"}}}}),
+        ToolPayload("manage_task",new{Action="list"}),
+        ToolPayload("manage_task",new{Action="status",TaskId=conversation+"/task-1"}),
+        ToolPayload("manage_subagents",new{Action="list"}),
+        ToolPayload("list_plugin_accounts",new{}),
+        ToolPayload("enter_plan_mode",new{}),
+        ToolPayload("exit_plan_mode",new{plan="Inspect local sources"})};
+    foreach(var p in safe){
+        var result=await gate.ReviewAsync(p,default);
+        Check(result is {Decision:"allow",Status:"delegated"},"Auto did not delegate: "+Json.Encode(result));
+        var invalid=p.DeepClone();invalid["toolCall"]!["args"]!["extra"]=true;
+        var input=await ReviewContext.BuildAsync(invalid,cfg,default);
+        Check((await ReviewRouting.EvaluateAsync(input,cfg,default)).Route=="model","Auto relaxed exact argument contracts");
+    }
+    foreach(var p in new[]{ToolPayload("run_command",new{CommandLine="Get-Content '"+sourceFile+"'"}),ToolPayload("schedule",new{Action="list"})})
+        Check((await ReviewRouting.EvaluateAsync(await ReviewContext.BuildAsync(p,cfg,default),cfg,default)).Route=="model","Auto delegated a command or scheduler");
+    foreach(var fallback in new[]{false,true}){
+        var plan=ToolPayload("exit_plan_mode",new{});
+        var question=ToolPayload("ask_question",new{questions=new[]{new{question="Scope?",options=new[]{"A","B"}}}});
+        if(fallback){
+            var id=Guid.NewGuid().ToString();
+            var path=Path.Combine(transcriptRoot,id,".system_generated","logs","transcript.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path,Json.Encode(new{step_index=0,source="MODEL",type="PLANNER_RESPONSE",content="fixture"})+"\n");
+            foreach(var p in new[]{plan,question}){p["conversationId"]=id;p["transcriptPath"]=path;}
+        }
+        await File.WriteAllTextAsync(Path.Combine(cfg.AntigravityConfigDirectory,"config.json"),Json.Encode(new{
+            userSettings=new{permissionPreset="AGENT_PERMISSION_PRESET_AUTO",enableTerminalSandbox=sandbox,globalPermissionGrants=new{ask=new[]{"ask_question(*)"}}}}));
+        foreach(var unattended in new[]{false,true}){
+            cfg.UnattendedMode=unattended;
+            foreach(var p in new[]{plan,question}){
+                var result=await gate.ReviewAsync(p,default);
+                var code=Json.Text(p["toolCall"],"name")=="exit_plan_mode"?"native_plan_approval":"native_ask_rule";
+                Check(unattended ? result is {Decision:"deny",ReasonCode:"unattended_human_handoff_denied"}&&result.OriginalReasonCode==code
+                    : result.Decision=="allow"&&result.NativeApprovalHandoff?.ReasonCode==code,"Auto lost native approval handoff: "+Json.Encode(result));
+            }
+        }
+    }
+});
+await Test("Auto bounded reads preserve sandbox, scope, bypass and project gates",async()=>{
+    var permissions=PermissionSnapshot.Read(settings,new JsonArray(scratch));
+    permissions["configured_permission_preset"]="AGENT_PERMISSION_PRESET_AUTO";
+    permissions["matching_projects"]=new JsonArray();
+    Task<ReviewRoute> Raw(string tool,JsonObject a)=>ReviewRouting.EvaluateRawAsync(tool,conversation,scratch,[scratch],a,permissions,settings,default);
+    foreach(var sandbox in new[]{true,false}){
+        permissions["global_settings"]!["enableTerminalSandbox"]=sandbox;
+        Check((await Raw("read_file",new(){["Path"]=sourceFile})).Route==(sandbox?"native":"model"),"Auto read ignored sandbox");
+        foreach(var path in new[]{Path.Combine(scratch,".env"),Path.Combine(scratch,"../outside.txt")})
+            Check((await Raw("read_file",new(){["Path"]=path})).Route=="model","Auto relaxed source scope");
+    }
+    // Existing verified skill documents are read-only fixtures; never create files in a user's profile.
+    var profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    var skill= new[]{Path.Combine(profile,".gemini","antigravity","builtin","skills"),Path.Combine(profile,".gemini","config","skills")}
+        .Where(Directory.Exists).SelectMany(p=>Directory.EnumerateFiles(p,"SKILL.md",new EnumerationOptions{
+            RecurseSubdirectories=true,IgnoreInaccessible=true,AttributesToSkip=FileAttributes.ReparsePoint}))
+        .FirstOrDefault(ScopedRead.IsSafeSkillDoc);
+    if(skill!=null)foreach(var sandbox in new[]{true,false}){
+        permissions["global_settings"]!["enableTerminalSandbox"]=sandbox;
+        var route=await Raw("read_file",new(){["Path"]=skill});
+        Check(route.Route==(sandbox?"native":"model")&&(!sandbox||route.RuleId=="verified_skill_doc_read"),"Auto skill read ignored verified scope or sandbox");
+    }
+    else Console.WriteLine("SKIP verified skill read fixture: no installed safe SKILL.md");
+    permissions["global_settings"]!["enableTerminalSandbox"]=true;
+    foreach(var bypass in new JsonNode?[]{JsonValue.Create(true),JsonValue.Create("false")})
+        Check((await Raw("update_focus",new(){["focus"]="Inspect",["BypassSandbox"]=bypass})).Route=="model","Auto bypass delegated");
+    permissions["matching_projects"]=new JsonArray(new JsonObject(),new JsonObject());
+    Check((await Raw("update_focus",new(){["focus"]="Inspect"})).Route=="model","ambiguous projects delegated");
+    permissions["matching_projects"]=new JsonArray(new JsonObject{["settings"]=new JsonObject{["enableTerminalSandbox"]=false}});
+    Check((await Raw("read_file",new(){["Path"]=sourceFile})).Route=="model","project sandbox override ignored");
+    permissions["configured_permission_preset"]="AGENT_PERMISSION_PRESET_REQUEST_REVIEW";
+    Check((await Raw("update_focus",new(){["focus"]="Inspect"})).Route=="model","unsupported preset delegated");
 });
 
 await Test("upstream low-risk shorthand maps to auto_approve", () => {
@@ -479,17 +567,55 @@ await Test("T08-T10 action identity excludes only verified display fields and bi
     b=a.DeepClone();b["toolCall"]!["args"]!["UnknownScope"]=true;
     Check((await ReviewContext.BuildAsync(b,settings,default)).ActionFingerprint!=z.ActionFingerprint,"unknown field excluded from identity");
 });
-await Test("T11-T16 zero offset and verified questions delegate, invalid ranges and private JSONL do not",async()=>{
+await Test("T11-T16 paginated offset, conversation artifacts, and verified questions delegate; invalid offsets, foreign artifacts, and private JSONL do not",async()=>{
     var question=ToolPayload("ask_question",new{questions=new[]{new{question="Which scope?",options=new[]{"One","Two"},is_multi_select=false}}});
     int calls=0;var gate=new ReviewGate(settings,policy,new FakeReviewer(_=>{calls++;return Task.FromResult("{\"outcome\":\"allow\"}");}));
     Check((await gate.ReviewAsync(question,default)).Decision=="allow","valid question not delegated");
     Check((await gate.ReviewAsync(ToolPayload("read_file",new{Path=sourceFile,ByteOffset=0,StartLine=1,EndLine=20}),default)).Decision=="allow"&&calls==0,"offset read called model");
-    foreach(var offset in new object[]{-1,1,"0",true})Check((await Route(ToolPayload("read_file",new{Path=sourceFile,ByteOffset=offset}))).Route=="model","unsupported offset delegated");
+    Check((await gate.ReviewAsync(ToolPayload("read_file",new{Path=sourceFile,ByteOffset=46080,StartLine=1,EndLine=20}),default)).Decision=="allow"&&calls==0,"paginated offset read called model");
+    foreach(var offset in new object[]{-1L,1073741825L,"0",true,1.5})Check((await Route(ToolPayload("read_file",new{Path=sourceFile,ByteOffset=offset}))).Route=="model","unsupported offset delegated: "+offset);
     Check((await Route(ToolPayload("read_file",new{Path=sourceFile,StartLine=2,EndLine=1}))).Route=="model","reversed range delegated");
     Check((await Route(ToolPayload("read_file",new{Path=sourceFile,Unknown=true}))).Route=="model","unknown field delegated");
     Check((await Route(ToolPayload("ask_question",new{questions=new[]{new{question="Scope?",options=new[]{"One","Two"},is_multi_select="false"}}}))).Route=="model","invalid question contract delegated");
     var jsonl=Path.Combine(scratch,"business.jsonl");await File.WriteAllTextAsync(jsonl,"{}\n");
     Check((await Route(ToolPayload("read_file",new{Path=jsonl,ByteOffset=0}))).Route=="model","unscoped JSONL delegated");
+
+    var artifactRoot=Path.Combine(root,".local","tests","artifact-"+Guid.NewGuid().ToString("N"));
+    var artifactSettings=System.Text.Json.JsonSerializer.Deserialize<Settings>(Json.Encode(settings),AgApproval.Json.Options)!;
+    artifactSettings.TranscriptRoots=[artifactRoot];
+    var artifactConvRoot=Path.Combine(artifactRoot,conversation);
+    var artifactTranscript=Path.Combine(artifactConvRoot,".system_generated","logs","transcript.jsonl");
+    Directory.CreateDirectory(Path.GetDirectoryName(artifactTranscript)!);
+    await File.WriteAllTextAsync(artifactTranscript,original);
+    try
+    {
+        var scratchBrief=Path.Combine(artifactConvRoot,"scratch","brief.md");
+        var scratchLog=Path.Combine(artifactConvRoot,"scratch","sub","run.log");
+        var stepOut=Path.Combine(artifactConvRoot,".system_generated","steps","74","output.txt");
+        var taskLog=Path.Combine(artifactConvRoot,".system_generated","tasks","task-1.log");
+        foreach(var f in new[]{scratchBrief,scratchLog,stepOut,taskLog}){Directory.CreateDirectory(Path.GetDirectoryName(f)!);await File.WriteAllTextAsync(f,"ok\n");}
+        JsonNode ArtifactRead(string p,long? byteOffset=null){
+            var n=ToolPayload("read_file",byteOffset is long off?(object)new{Path=p,ByteOffset=off}:new{Path=p});
+            n["transcriptPath"]=artifactTranscript;
+            return n;
+        }
+        async Task<ReviewRoute> RouteArtifact(JsonNode p)=>await ReviewRouting.EvaluateAsync(await ReviewContext.BuildAsync(p,artifactSettings,default),artifactSettings,default);
+        foreach(var f in new[]{scratchBrief,scratchLog,stepOut,taskLog})
+        {
+            var route=await RouteArtifact(ArtifactRead(f,46080));
+            Check(route is {Route:"native",RuleId:"conversation_artifact_read"},"conversation artifact read fell back to model: "+f+" -> "+route.Route+"/"+route.RuleId+"/"+route.Reason);
+        }
+        var foreignBrief=Path.Combine(artifactRoot,Guid.NewGuid().ToString(),"scratch","brief.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(foreignBrief)!);await File.WriteAllTextAsync(foreignBrief,"foreign");
+        var scratchEnv=Path.Combine(artifactConvRoot,"scratch",".env");await File.WriteAllTextAsync(scratchEnv,"SECRET=1");
+        var scratchSecret=Path.Combine(artifactConvRoot,"scratch","secret.txt");await File.WriteAllTextAsync(scratchSecret,"secret");
+        var scratchJsonl=Path.Combine(artifactConvRoot,"scratch","dump.jsonl");await File.WriteAllTextAsync(scratchJsonl,"{}\n");
+        var badStep=Path.Combine(artifactConvRoot,".system_generated","steps","abc","output.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(badStep)!);await File.WriteAllTextAsync(badStep,"bad");
+        foreach(var unsafePath in new[]{foreignBrief,artifactTranscript,scratchEnv,scratchSecret,scratchJsonl,badStep})
+            Check((await RouteArtifact(ArtifactRead(unsafePath))).Route=="model","unsafe conversation artifact delegated: "+unsafePath);
+    }
+    finally{try{Directory.Delete(artifactRoot,true);}catch{}}
 });
 await Test("T17 retry rollback preserves old restrictions and binds only the active proposal",async()=>{
     var p=Payload();p["stepIdx"]=569;var call=p["toolCall"]!.DeepClone();

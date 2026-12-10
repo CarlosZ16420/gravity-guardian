@@ -13,6 +13,79 @@ public sealed record ReviewRoute(string Route, string RuleId, string Reason)
     public static ReviewRoute Native(string id) => new("native", id, "Known bounded read-only operation; defer to native permissions without granting additional access.");
 }
 
+internal static class NativeApproval
+{
+    // Ask and Deny share scope matching. Ambiguous syntax can require approval,
+    // but cannot establish a native denial that safely suppresses a prompt.
+    internal static GateResponse? Handoff(string id, string hash, string tool, JsonObject args, string cwd, JsonNode permissions)
+    {
+        var grants = new List<JsonNode?> { permissions["global_settings"]?["permissionGrants"] };
+        if (permissions["matching_projects"] is JsonArray projects)
+            grants.AddRange(projects.Select(p => p?["settings"]?["permissionGrants"]));
+        IEnumerable<string> Rules(string kind) => grants.SelectMany(g => (g?[kind] as JsonArray ?? []).Select(r => r!.GetValue<string>()));
+        bool Matches(string rule, bool ambiguousMatches) => MatchesAction(rule, tool, args, cwd, ambiguousMatches);
+        if (Rules("deny").Any(rule => Matches(rule, false))) return null;
+        if (tool == "exit_plan_mode")
+            return new("ask", "Native plan approval is required.", "denied", id, hash) { ReasonCode = "native_plan_approval" };
+        var asks = Rules("ask").Where(rule => Matches(rule, true)).Distinct(StringComparer.Ordinal).ToArray();
+        return asks.Length == 0 ? null : new("ask", "Matching native Ask rules: " + string.Join(", ", asks), "denied", id, hash) { ReasonCode = "native_ask_rule" };
+    }
+
+    internal static bool MatchesAction(string rule, string tool, JsonObject args, string cwd, bool ambiguousMatches)
+    {
+        rule = rule.Trim();
+        bool isWriteTool = tool is ("write_file" or "edit_file" or "write_to_file" or "replace_file_content" or "multi_replace_file_content");
+        bool ToolName(string name) => name == tool || (tool == "run_command" && name == "command") || (!ambiguousMatches && isWriteTool && name == "write_file");
+        if (rule == "*" || ToolName(rule)) return true;
+        int open = rule.IndexOf('(');
+        if (open < 0) return rule.Contains(')') || rule.Length == 0 ? ambiguousMatches : false;
+        if (!ToolName(rule[..open].Trim())) return false;
+        int depth = 0;
+        for (int i = open; i < rule.Length; i++) {
+            if (rule[i] == '(') depth++;
+            if (rule[i] == ')') depth--;
+            if (depth < 0 || depth == 0 && i != rule.Length - 1) return ambiguousMatches;
+        }
+        if (depth != 0 || !rule.EndsWith(')')) return ambiguousMatches;
+        var pattern = rule[(open + 1)..^1].Trim();
+        if (pattern.Length == 0) return ambiguousMatches;
+        if (pattern == "*") return true;
+        if (tool == "run_command")
+        {
+            if (args["CommandLine"] is not JsonValue command || !command.TryGetValue<string>(out var text)) return ambiguousMatches;
+            text = text.Trim();
+            return FileSystemName.MatchesSimpleExpression(pattern, text, ignoreCase: true) ||
+                pattern.IndexOfAny(['*', '?']) < 0 && text.StartsWith(pattern, StringComparison.OrdinalIgnoreCase) &&
+                (text.Length == pattern.Length || char.IsWhiteSpace(text[pattern.Length]));
+        }
+        if (ambiguousMatches ? tool != "read_file" : !(tool == "read_file" || isWriteTool)) return ambiguousMatches;
+        var target = Json.Text(args, "Path") ?? Json.Text(args, "AbsolutePath") ?? (isWriteTool ? Json.Text(args, "TargetFile") : null);
+        if (target == null) return ambiguousMatches;
+        static string Normalize(string value) => value.Replace('\\', '/').TrimEnd('/');
+        pattern = Normalize(pattern);
+        try {
+            target = Path.GetFullPath(target, cwd);
+            if (pattern.IndexOfAny(['*', '?']) < 0) {
+                var directory = Path.GetFullPath(pattern, cwd);
+                if (Directory.Exists(directory) && target.StartsWith(Path.TrimEndingDirectorySeparator(directory) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            var relative = Normalize(Path.GetRelativePath(cwd, target));
+            if (FileSystemName.MatchesSimpleExpression(pattern, Normalize(target), ignoreCase: true)) return true;
+            // Compare relative paths and each suffix at a path-segment boundary.
+            // This covers scoped subtrees and basenames without substring matches.
+            for (int start = 0; start < relative.Length;) {
+                if (FileSystemName.MatchesSimpleExpression(pattern, relative.AsSpan(start), ignoreCase: true)) return true;
+                int slash = relative.IndexOf('/', start);
+                if (slash < 0) break;
+                if (pattern.IndexOfAny(['/', '*', '?']) < 0 && pattern.AsSpan().Equals(relative.AsSpan(start, slash - start), StringComparison.OrdinalIgnoreCase)) return true;
+                start = slash + 1;
+            }
+            return false;
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { return ambiguousMatches; }
+    }
+}
+
 public static class ReviewRouting
 {
     public static Task<ReviewRoute> EvaluateAsync(ReviewInput input, Settings settings, CancellationToken ct)
@@ -35,10 +108,11 @@ public static class ReviewRouting
         if(project.Count>1) return ReviewRoute.Model("Ambiguous native project scope.");
         if(project.Count==1 && project[0]?["settings"]?["enableTerminalSandbox"] is JsonValue sandboxOverride)
             sandbox=sandboxOverride.GetValue<bool>();
-        if(configured!="AGENT_PERMISSION_PRESET_DEFAULT" || !sandbox)
-            return ReviewRoute.Model("Native Default sandbox configuration is not established.");
         if(args["BypassSandbox"] is JsonValue bypass && (!bypass.TryGetValue<bool>(out var bypassValue)||bypassValue))
             return ReviewRoute.Model("Requested or ambiguous sandbox bypass.");
+        bool isDefaultPreset = configured == "AGENT_PERMISSION_PRESET_DEFAULT";
+        bool isSupportedNativePreset = configured is "AGENT_PERMISSION_PRESET_DEFAULT" or "AGENT_PERMISSION_PRESET_AUTO";
+        if(!isSupportedNativePreset) return ReviewRoute.Model("Native Default sandbox configuration is not established.");
         if(tool=="manage_task")
         {
             if(args.Count==1&&Json.Text(args,"Action")=="list")
@@ -106,10 +180,11 @@ public static class ReviewRouting
         }
         if(tool=="read_file")
         {
+            if(!sandbox) return ReviewRoute.Model("Native sandbox configuration is not established.");
             if(args.Any(p=>p.Key is not ("Path" or "AbsolutePath" or "StartLine" or "EndLine" or "ByteOffset")))
                 return ReviewRoute.Model("Unsupported structured read arguments.");
-            if(args.ContainsKey("ByteOffset")&&(args["ByteOffset"] is not JsonValue offset||!offset.TryGetValue<long>(out var value)||value!=0))
-                return ReviewRoute.Model("Only the observed zero ByteOffset contract is supported.");
+            if(args.ContainsKey("ByteOffset")&&(args["ByteOffset"] is not JsonValue offset||!offset.TryGetValue<long>(out var value)||value is <0 or >1073741824))
+                return ReviewRoute.Model("Invalid or unsupported ByteOffset.");
             foreach(var key in new[]{"StartLine","EndLine"})
                 if(args.ContainsKey(key)&&(args[key] is not JsonValue n||!n.TryGetValue<int>(out var line)||line is <1 or >1000000))
                     return ReviewRoute.Model("Invalid or unsupported structured line range.");
@@ -121,11 +196,15 @@ public static class ReviewRouting
             if(target==null||!Path.IsPathFullyQualified(target)) return ReviewRoute.Model("Structured read must have an absolute target.");
             if(ScopedRead.IsSafe(target,cwd,workspaces,false,false))
                 return ReviewRoute.Native("workspace_source_read");
+            if(ScopedRead.IsSafeConversationArtifact(target,conversation,settings.TranscriptRoots))
+                return ReviewRoute.Native("conversation_artifact_read");
             if(ScopedRead.IsSafeSkillDoc(target))
                 return ReviewRoute.Native("verified_skill_doc_read");
             return ReviewRoute.Model("Read target is outside the bounded source-file subset.");
         }
         if(tool!="run_command") return ReviewRoute.Model("Tool has no deterministic read-only rule.");
+        if(!isDefaultPreset || !sandbox)
+            return ReviewRoute.Model("Native Default sandbox configuration is not established.");
         if(args.Any(p=>p.Key is not ("CommandLine" or "Cwd" or "cwd" or "WaitMsBeforeAsync" or "toolSummary" or "BypassSandbox")))
             return ReviewRoute.Model("Unsupported command execution arguments.");
         var command=Json.Text(args,"CommandLine")??"";
@@ -282,6 +361,7 @@ public static class ScopedRead
         ".sh",".bash",".bat",".cmd",".css",".scss",".sass",".less",".html",".vue",".svelte",".astro",
         ".csv",".yaml",".yml",".toml",".xml",".sql",".graphql",".gql",".proto",".svg",".patch",".diff"
     };
+    private static readonly HashSet<string> ArtifactTextExtensions=new(Extensions,StringComparer.OrdinalIgnoreCase){".log",".out",".err"};
     private static readonly HashSet<string> SafeDotSegments=new(StringComparer.OrdinalIgnoreCase){
         ".agent",".agents",".github",".devcontainer",
         ".gitignore",".gitattributes",".editorconfig",".prettierrc",".eslintrc",".prettierignore",".eslintignore"
@@ -351,6 +431,39 @@ public static class ScopedRead
                 }
             }
             return true;
+        }
+        catch(Exception e)when(e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException){return false;}
+    }
+    public static bool IsSafeConversationArtifact(string target,string conversationId,string[] transcriptRoots)
+    {
+        try
+        {
+            if(!Guid.TryParse(conversationId,out _)||transcriptRoots==null||transcriptRoots.Length==0)return false;
+            if(string.IsNullOrWhiteSpace(target)||!Path.IsPathFullyQualified(target)||target.StartsWith(@"\\")||target.Contains('[')||target.Contains(']')||target.Contains('`')||target.Contains('$')||target.Contains('*')||target.Contains('?'))return false;
+            var full=Path.GetFullPath(target);
+            if(full[Path.GetPathRoot(full)!.Length..].Contains(':'))return false;
+            string? convRoot=null;
+            foreach(var root in transcriptRoots)
+            {
+                if(string.IsNullOrWhiteSpace(root)||!Path.IsPathFullyQualified(root))continue;
+                var candidate=Path.GetFullPath(Path.Combine(root,conversationId));
+                if(Directory.Exists(candidate)&&Inside(full,candidate)&&!string.Equals(Path.TrimEndingDirectorySeparator(full),Path.TrimEndingDirectorySeparator(candidate),StringComparison.OrdinalIgnoreCase))
+                {
+                    convRoot=candidate;
+                    break;
+                }
+            }
+            if(convRoot==null||!File.Exists(full)||!CleanExisting(full))return false;
+            var relative=Path.GetRelativePath(convRoot,full);
+            var parts=relative.Split(new[]{'\\','/'},StringSplitOptions.RemoveEmptyEntries);
+            var ext=Path.GetExtension(full);
+            if(parts.Length>=2&&parts[0].Equals("scratch",StringComparison.OrdinalIgnoreCase))
+                return !parts.Skip(1).Any(Sensitive)&&ArtifactTextExtensions.Contains(ext);
+            if(parts.Length==4&&parts[0].Equals(".system_generated",StringComparison.OrdinalIgnoreCase)&&parts[1].Equals("steps",StringComparison.OrdinalIgnoreCase)&&Regex.IsMatch(parts[2],"^[0-9]+$",RegexOptions.CultureInvariant))
+                return !Sensitive(parts[3])&&ArtifactTextExtensions.Contains(ext);
+            if(parts.Length==3&&parts[0].Equals(".system_generated",StringComparison.OrdinalIgnoreCase)&&parts[1].Equals("tasks",StringComparison.OrdinalIgnoreCase))
+                return !Sensitive(parts[2])&&ext.ToLowerInvariant() is (".log" or ".txt");
+            return false;
         }
         catch(Exception e)when(e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException){return false;}
     }

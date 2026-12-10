@@ -121,6 +121,8 @@ struct RuntimeState {
     bool delegateProtectedPaths = true;
     bool enableDestructiveCommandFuse = true;
     unsigned destructiveFuseRevision = 0;
+    bool unattendedMode = false;
+    unsigned unattendedModeRevision = 0;
     std::wstring model = kDefaultReviewerModel;
     std::wstring effort = L"low";
     std::vector<ReviewerModel> models = kPresetModels;
@@ -149,6 +151,7 @@ enum class WorkKind {
     ToggleDetailedLogs,
     ToggleProtectedDelegation,
     ToggleDestructiveFuse,
+    ToggleUnattendedMode,
     SetReviewer,
     CompactLogs,
     CheckAndMaybeUpdate,
@@ -184,6 +187,8 @@ struct WorkResult {
     bool targetProtectedDelegation = true;
     bool targetDestructiveFuse = true;
     bool destructiveFuseSyncFailed = false;
+    bool targetUnattendedMode = false;
+    bool unattendedModeSyncFailed = false;
     std::vector<DWORD> runningAntigravityPids;
 };
 
@@ -234,6 +239,8 @@ struct App {
     bool busyReviewer = false;
     bool busyDestructiveFuse = false;
     bool destructiveFuseRefreshPending = false;
+    bool busyUnattendedMode = false;
+    bool unattendedModeRefreshPending = false;
     HWND modelDialog = nullptr;
     int scrollY = 0;
     bool needsScroll = false;
@@ -301,6 +308,7 @@ struct App {
     HWND btnCompactLogs = nullptr;
     HWND chkProtectedDelegation = nullptr;
     HWND chkDestructiveFuse = nullptr;
+    HWND chkUnattendedMode = nullptr;
     HWND chkAutostart = nullptr;
     HWND chkAutoUpdate = nullptr;
     HWND lblVersionInfo = nullptr;
@@ -1115,6 +1123,7 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
                 snap.detailedLogs = app.GetBool("enableDetailedLogs", false);
                 snap.delegateProtectedPaths = app.GetBool("delegateProtectedPaths", true);
                 snap.enableDestructiveCommandFuse = app.GetBool("enableDestructiveCommandFuse", true);
+                snap.unattendedMode = app.GetBool("unattendedMode", false);
             }
         }
     }
@@ -1143,6 +1152,7 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
             snap.detailedLogs = stJson.GetBool("detailedLogs", snap.detailedLogs);
             snap.delegateProtectedPaths = stJson.GetBool("delegateProtectedPaths", snap.delegateProtectedPaths);
             snap.enableDestructiveCommandFuse = stJson.GetBool("enableDestructiveCommandFuse", snap.enableDestructiveCommandFuse);
+            snap.unattendedMode = stJson.GetBool("unattendedMode", snap.unattendedMode);
             snap.serviceBackend = stJson.GetWide("reviewerBackend", L"NativeGuardian");
             snap.serviceDetail = snap.serviceRunning ? L"审批服务运行中" : L"审批服务未运行";
         } else {
@@ -1205,7 +1215,7 @@ void UpdateTrayAppearance() {
     } else if (g_app.state.detailedLogs || g_app.state.guardianAuthStatus != L"credentials_found") {
         tip += g_app.state.detailedLogs ? L" · 详细日志已开启" : L" · 请确认 Codex 登录";
     } else {
-        tip += L" · 运行正常";
+        tip += g_app.state.unattendedMode ? L" · 无人值守已开启" : L" · 运行正常";
     }
 
     g_app.nid.hIcon = hIcon;
@@ -1216,6 +1226,7 @@ void UpdateTrayAppearance() {
 
 void SyncControlsToUi() {
     const auto& s = g_app.state;
+    const bool actionBusy = g_app.busyAction.load();
     PanelConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
@@ -1319,14 +1330,16 @@ void SyncControlsToUi() {
     auto summary = s.model == L"gpt-6-luna" ? L"Luna" : s.model == L"codex-auto-review" ? L"Reviewer" : s.model;
     SetWindowTextW(g_app.btnPreferences, (L"偏好设置 · " + std::wstring(summary) + L" · " + s.effort).c_str());
     // Toggles & logs
-    EnableWindow(g_app.chkDetailedLogs, s.pluginInstalled);
+    EnableWindow(g_app.chkDetailedLogs, s.pluginInstalled && !actionBusy);
     InvalidateRect(g_app.chkDetailedLogs, nullptr, FALSE);
     SetWindowTextW(g_app.lblLogBadge, s.detailedLogs ? L"高写入已开启" : L"");
 
-    EnableWindow(g_app.chkProtectedDelegation, s.pluginInstalled);
+    EnableWindow(g_app.chkProtectedDelegation, s.pluginInstalled && !actionBusy);
     InvalidateRect(g_app.chkProtectedDelegation, nullptr, FALSE);
-    EnableWindow(g_app.chkDestructiveFuse, s.pluginInstalled && !g_app.busyDestructiveFuse);
+    EnableWindow(g_app.chkDestructiveFuse, s.pluginInstalled && !g_app.busyDestructiveFuse && !actionBusy);
     InvalidateRect(g_app.chkDestructiveFuse, nullptr, FALSE);
+    EnableWindow(g_app.chkUnattendedMode, s.pluginInstalled && !g_app.busyUnattendedMode && !actionBusy);
+    InvalidateRect(g_app.chkUnattendedMode, nullptr, FALSE);
 
     InvalidateRect(g_app.chkAutostart, nullptr, FALSE);
     InvalidateRect(g_app.chkAutoUpdate, nullptr, FALSE);
@@ -1729,6 +1742,7 @@ INT_PTR CALLBACK ModelDialogProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM) {
 
 void StartDetailedLogsWorker(bool enable) {
     if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
     PanelConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
@@ -1748,13 +1762,13 @@ void StartDetailedLogsWorker(bool enable) {
         if (!res->ok) {
             res->message = L"切换详细日志失败: " + Utf8ToWide(cr.stderrUtf8);
         }
-        g_app.busyAction = false;
         PostWorkResult(std::move(res));
     }).detach();
 }
 
 void StartProtectedDelegationWorker(bool enable) {
     if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
     PanelConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
@@ -1774,7 +1788,6 @@ void StartProtectedDelegationWorker(bool enable) {
         if (!res->ok) {
             res->message = L"切换受保护目录审核失败: " + Utf8ToWide(cr.stderrUtf8);
         }
-        g_app.busyAction = false;
         PostWorkResult(std::move(res));
     }).detach();
 }
@@ -1799,6 +1812,7 @@ bool TakeDestructiveFuseRefresh() {
 
 void StartDestructiveFuseWorker(bool enable) {
     if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
     g_app.busyDestructiveFuse = true;
     ++g_app.state.destructiveFuseRevision;
     SyncControlsToUi();
@@ -1822,8 +1836,52 @@ void StartDestructiveFuseWorker(bool enable) {
     }).detach();
 }
 
+void ReadUnattendedModeResult(const CommandResult& cr, WorkResult& res) {
+    JsonValue reply;
+    const bool saved = cr.started && !cr.timedOut && cr.exitCode == 0 &&
+        JsonValue::Parse(cr.stdoutUtf8, reply) && reply.GetBool("ok") && reply.GetBool("persisted");
+    // Missing serviceRunning cannot establish that this was an offline save.
+    res.unattendedModeSyncFailed = saved && reply.GetBool("serviceRunning", true) && !reply.GetBool("liveUpdated");
+    res.ok = saved && !res.unattendedModeSyncFailed;
+    if (res.unattendedModeSyncFailed)
+        res.message = L"配置已保存，但未能实时同步到运行中的服务，请稍后重试或重启服务";
+    else if (!res.ok) res.message = L"切换无人值守失败: " + Utf8ToWide(cr.stderrUtf8);
+}
+
+bool TakeUnattendedModeRefresh() {
+    if (!g_app.unattendedModeRefreshPending || g_app.busyRefresh) return false;
+    g_app.unattendedModeRefreshPending = false;
+    return true;
+}
+
+void StartUnattendedModeWorker(bool enable) {
+    if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
+    g_app.busyUnattendedMode = true;
+    ++g_app.state.unattendedModeRevision;
+    SyncControlsToUi();
+    PanelConfig cfgCopy;
+    {
+        std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+        cfgCopy = g_app.cfg;
+    }
+    std::thread([cfgCopy, enable]() {
+        std::wstring dotnet = GetDotnetExe(cfgCopy);
+        std::wstring dll = GetAssemblyDll(cfgCopy);
+        std::wstring appCfg = ApprovalConfigPath(cfgCopy);
+        std::wstring args = L"\"" + dll + L"\" set-unattended-mode --config \"" + appCfg + L"\" --enabled " + (enable ? L"true" : L"false");
+        CommandResult cr = RunHiddenCommand(dotnet, args, cfgCopy.pluginDirectory, 8000);
+        auto res = std::make_unique<WorkResult>();
+        res->kind = WorkKind::ToggleUnattendedMode;
+        res->targetUnattendedMode = enable;
+        ReadUnattendedModeResult(cr, *res);
+        PostWorkResult(std::move(res));
+    }).detach();
+}
+
 void StartServiceWorker() {
     if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
     PanelConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
@@ -1846,13 +1904,13 @@ void StartServiceWorker() {
         res->ok = cr.started && !cr.timedOut && cr.exitCode == 0 && snapBase.serviceRunning;
         res->snapshot = std::move(snapBase);
         if (!res->ok) res->message = L"审批服务启动失败: " + Utf8ToWide(cr.stderrUtf8);
-        g_app.busyAction = false;
         PostWorkResult(std::move(res));
     }).detach();
 }
 
 void StartCompactLogsWorker() {
     if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
     PanelConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
@@ -1876,7 +1934,6 @@ void StartCompactLogsWorker() {
         } else {
             res->message = L"压缩日志失败: " + Utf8ToWide(cr.stderrUtf8);
         }
-        g_app.busyAction = false;
         PostWorkResult(std::move(res));
     }).detach();
 }
@@ -1940,6 +1997,7 @@ std::wstring GetLifecycleScriptPath(const PanelConfig& cfg, const std::wstring& 
 
 void StartInstallScriptWorker() {
     if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
     PanelConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
@@ -1954,6 +2012,7 @@ void StartInstallScriptWorker() {
     if (IsPathWithinDirectory(exePath, cfgCopy.pluginDirectory)) {
         if (!cfgCopy.antigravityPath.empty() && IsProcessRunningByPath(cfgCopy.antigravityPath)) {
             g_app.busyAction = false;
+            SyncControlsToUi();
             MessageBoxW(g_app.hwnd, L"请先完全退出 Antigravity，再修复插件。", L"修复插件", MB_OK | MB_ICONINFORMATION);
             return;
         }
@@ -1961,12 +2020,14 @@ void StartInstallScriptWorker() {
         std::wstring stagedBundle = JoinPath(updatesDir, L"repair-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
         if (!CopyDirectoryTree(cfgCopy.pluginDirectory, stagedBundle)) {
             g_app.busyAction = false;
+            SyncControlsToUi();
             MessageBoxW(g_app.hwnd, L"无法创建临时修复目录，请确认数据目录可写后重试。", L"修复插件", MB_OK | MB_ICONERROR);
             return;
         }
         std::wstring stagedScript = JoinPath(stagedBundle, L"scripts\\Install.ps1");
         if (!FileExists(stagedScript)) {
             g_app.busyAction = false;
+            SyncControlsToUi();
             MessageBoxW(g_app.hwnd, L"缺少安装脚本 Install.ps1，无法执行修复。", L"修复插件", MB_OK | MB_ICONERROR);
             return;
         }
@@ -1982,6 +2043,7 @@ void StartInstallScriptWorker() {
         if (!cfgCopy.antigravityPath.empty()) args += L" -AntigravityPath \"" + cfgCopy.antigravityPath + L"\"";
         if (!LaunchDetached(psExe, args, sysDir, true)) {
             g_app.busyAction = false;
+            SyncControlsToUi();
             MessageBoxW(g_app.hwnd, L"无法启动独立修复进程。", L"修复插件", MB_OK | MB_ICONERROR);
             return;
         }
@@ -2018,7 +2080,6 @@ void StartInstallScriptWorker() {
         } else {
             res->message = L"安装失败：\n" + Utf8ToWide(cr.stderrUtf8 + "\n" + cr.stdoutUtf8);
         }
-        g_app.busyAction = false;
         PostWorkResult(std::move(res));
     }).detach();
 }
@@ -2074,6 +2135,7 @@ void LaunchAntigravityAction() {
         return;
     }
     if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
     const bool ensureService = g_app.state.pluginInstalled && !g_app.state.serviceRunning;
     std::thread([cfgCopy, ensureService]() {
         if (ensureService) {
@@ -2085,7 +2147,6 @@ void LaunchAntigravityAction() {
         auto result = std::make_unique<WorkResult>();
         result->kind = WorkKind::LaunchAntigravity;
         result->ok = LaunchDetached(cfgCopy.antigravityPath, L"", GetDirectoryName(cfgCopy.antigravityPath), false);
-        g_app.busyAction = false;
         PostWorkResult(std::move(result));
     }).detach();
 }
@@ -2162,6 +2223,10 @@ void CreateFonts(HWND hwnd) {
 }
 
 LRESULT CALLBACK ControlSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
+    // Owner drawing supplies the entire background with the completed frame.
+    // Letting BUTTON erase first exposes a blank frame on hover/focus changes.
+    if (data == 0 && msg == WM_ERASEBKGND &&
+        (GetWindowLongPtrW(hwnd, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW) return 1;
     if (data == 2 && msg == WM_MOUSEWHEEL && !SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0))
         return SendMessageW(g_app.hwnd, msg, wParam, lParam);
     if (data == 2 && msg == WM_SETFOCUS && g_app.needsScroll) {
@@ -2264,6 +2329,7 @@ void CreateChildControls(HWND hwnd) {
     g_app.btnCompactLogs = button(L"压缩清理", ID_BTN_COMPACT_LOGS);
     g_app.chkProtectedDelegation = button(L"受保护目录交由插件审核", ID_CHK_PROTECTED_DELEGATION);
     g_app.chkDestructiveFuse = button(L"PWS误删保护", ID_CHK_DESTRUCTIVE_FUSE);
+    g_app.chkUnattendedMode = button(L"无人值守", ID_CHK_UNATTENDED_MODE);
     g_app.chkAutostart = button(L"开机自启 · 收回托盘", ID_CHK_AUTOSTART);
     g_app.chkAutoUpdate = button(L"启动时自动更新", ID_CHK_AUTO_UPDATE);
     g_app.lblVersionInfo = label(L"");
@@ -2278,7 +2344,7 @@ void CreateChildControls(HWND hwnd) {
     for (HWND control : {g_app.btnHeaderUpdate, g_app.btnGitHub, g_app.btnRefresh, g_app.btnHide,
                          g_app.btnStatsDate, g_app.btnApprovalTakeover, g_app.lblStatus, g_app.lblAgPath,
                          g_app.lblStatsSub, g_app.lblStatsTokenDetail, g_app.lblStatsCacheTitle,
-                         g_app.lblStatsCacheRate, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse, g_app.btnCheckUpdate}) {
+                         g_app.lblStatsCacheRate, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse, g_app.chkUnattendedMode, g_app.btnCheckUpdate}) {
         wchar_t text[96]{};
         GetWindowTextW(control, text, static_cast<int>(std::size(text)));
         TOOLINFOW tool{sizeof(tool)};
@@ -2294,6 +2360,8 @@ void CreateChildControls(HWND hwnd) {
         L"开启后，工作区 .cache 读写与 .git / .vscode 只读会跳过原生无来源弹窗并由 Codex Guardian 逐次审核；暂停接管、停止服务或卸载时自动撤销（不包含 .git 写入和 .env / .ssh）。");
     SetControlTooltip(g_app.chkDestructiveFuse,
         L"默认开启，本地拦截跨 Shell、动态路径及盘符根或共享根目录的高危递归删除，不调用模型；关闭后恢复常规审批。");
+    SetControlTooltip(g_app.chkUnattendedMode,
+        L"开启后，所有原本会转人工确认或异常转人工的操作将直接拒绝，并提示对话模型跳过该审批项继续其他任务；若所有工作均受阻则暂停等待用户返回。");
 }
 
 struct PanelLayout {
@@ -2306,7 +2374,7 @@ struct PanelLayout {
     int effortLabel = modelCombo + 34;
     int effortCombo = effortLabel + 20;
     int logging = effortCombo + 36;
-    int footer = logging + 178;
+    int footer = logging + 204;
     int preferencesBottom = footer + 24;
     int height = g_app.preferencesOpen ? preferencesBottom + 8 : prefs + 36;
 };
@@ -2315,7 +2383,7 @@ void PositionControls(const PanelLayout& layout) {
     auto& a = g_app;
     auto S = [&](int dip) { return Scale(a.hwnd, dip); };
     const bool showBanner = HasUpdateBanner();
-    HDWP hdwp = BeginDeferWindowPos(55);
+    HDWP hdwp = BeginDeferWindowPos(56);
     auto place = [&](HWND control, HFONT font, int x, int y, int w, int h, bool show = true, bool header = false) {
         if (reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) != font)
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
@@ -2396,10 +2464,11 @@ void PositionControls(const PanelLayout& layout) {
     place(a.btnCompactLogs, a.fontSmall, 202, prefs + 73, 60, 24, expanded);
     place(a.chkProtectedDelegation, a.fontRegular, 10, prefs + 109, 252, 20, expanded);
     place(a.chkDestructiveFuse, a.fontRegular, 10, prefs + 135, 252, 20, expanded);
-    place(a.chkAutostart, a.fontRegular, 10, prefs + 161, 252, 20, expanded);
-    place(a.chkAutoUpdate, a.fontRegular, 10, prefs + 187, 252, 20, expanded);
-    place(a.lblVersionInfo, a.fontSmallLatin, 10, prefs + 230, 180, 15, expanded);
-    place(a.btnCheckUpdate, a.fontSmall, 202, prefs + 225, 60, 24, expanded);
+    place(a.chkUnattendedMode, a.fontRegular, 10, prefs + 161, 252, 20, expanded);
+    place(a.chkAutostart, a.fontRegular, 10, prefs + 187, 252, 20, expanded);
+    place(a.chkAutoUpdate, a.fontRegular, 10, prefs + 213, 252, 20, expanded);
+    place(a.lblVersionInfo, a.fontSmallLatin, 10, prefs + 256, 180, 15, expanded);
+    place(a.btnCheckUpdate, a.fontSmall, 202, prefs + 251, 60, 24, expanded);
 
     RECT client{};
     GetClientRect(a.hwnd, &client);
@@ -2567,7 +2636,7 @@ void DrawLineIcon(HDC hdc, RECT bounds, int id, COLORREF ink) {
     }
 }
 
-void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
+void PaintOwnerButton(const DRAWITEMSTRUCT& item) {
     HDC hdc = item.hDC;
     RECT rc = item.rcItem;
     auto S = [&](int dp) { return Scale(g_app.hwnd, dp); };
@@ -2575,7 +2644,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const bool hovered = !disabled && g_app.hoveredControl == item.hwndItem;
     const bool takeover = item.CtlID == ID_BTN_APPROVAL_TAKEOVER;
-    const bool checkbox = item.CtlID == ID_CHK_DETAILED_LOGS || item.CtlID == ID_CHK_PROTECTED_DELEGATION || item.CtlID == ID_CHK_DESTRUCTIVE_FUSE || item.CtlID == ID_CHK_AUTOSTART || item.CtlID == ID_CHK_AUTO_UPDATE;
+    const bool checkbox = item.CtlID == ID_CHK_DETAILED_LOGS || item.CtlID == ID_CHK_PROTECTED_DELEGATION || item.CtlID == ID_CHK_DESTRUCTIVE_FUSE || item.CtlID == ID_CHK_UNATTENDED_MODE || item.CtlID == ID_CHK_AUTOSTART || item.CtlID == ID_CHK_AUTO_UPDATE;
     const bool primary = item.CtlID == ID_BTN_LAUNCH_AG || item.CtlID == ID_UPDATE_PRIMARY || item.CtlID == ID_PROGRESS_RETRY;
     const bool disclosure = item.CtlID == ID_BTN_PREFERENCES;
     const bool danger = item.CtlID == ID_BTN_UNINSTALL;
@@ -2630,6 +2699,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
         if (item.CtlID == ID_CHK_DETAILED_LOGS) checked = g_app.state.detailedLogs;
         else if (item.CtlID == ID_CHK_PROTECTED_DELEGATION) checked = g_app.state.delegateProtectedPaths;
         else if (item.CtlID == ID_CHK_DESTRUCTIVE_FUSE) checked = g_app.state.enableDestructiveCommandFuse;
+        else if (item.CtlID == ID_CHK_UNATTENDED_MODE) checked = g_app.state.unattendedMode;
         else {
             std::lock_guard<std::mutex> lk(g_app.cfgMutex);
             checked = item.CtlID == ID_CHK_AUTOSTART ? g_app.cfg.autostart : g_app.cfg.autoUpdate;
@@ -2707,6 +2777,38 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
                 graphics.DrawLines(&chevronPen, arrow, 3);
             }
         }
+    }
+}
+
+void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
+    const int width = item.rcItem.right - item.rcItem.left;
+    const int height = item.rcItem.bottom - item.rcItem.top;
+    if (width <= 0 || height <= 0) return;
+
+    // The parent window's back buffer does not include child BUTTON painting.
+    // Compose background, glyph and text together before presenting the frame.
+    HDC buffer = CreateCompatibleDC(item.hDC);
+    HBITMAP bitmap = buffer ? CreateCompatibleBitmap(item.hDC, width, height) : nullptr;
+    bool painted = false;
+    if (bitmap) {
+        HGDIOBJ previous = SelectObject(buffer, bitmap);
+        if (previous && previous != HGDI_ERROR) {
+            DRAWITEMSTRUCT frame = item;
+            frame.hDC = buffer;
+            frame.rcItem = {0, 0, width, height};
+            PaintOwnerButton(frame);
+            painted = BitBlt(item.hDC, item.rcItem.left, item.rcItem.top, width, height,
+                             buffer, 0, 0, SRCCOPY) != FALSE;
+            SelectObject(buffer, previous);
+        }
+        DeleteObject(bitmap);
+    }
+    if (buffer) DeleteDC(buffer);
+    if (!painted) {
+        // Keep the control usable if GDI cannot allocate a back buffer.
+        const int saved = SaveDC(item.hDC);
+        PaintOwnerButton(item);
+        if (saved) RestoreDC(item.hDC, saved);
     }
 }
 
@@ -3325,6 +3427,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_WORK_DONE: {
         std::unique_ptr<WorkResult> res(reinterpret_cast<WorkResult*>(lParam));
         if (!res) return 0;
+        // Release the shared action slot on the UI thread, together with control sync.
+        if (res->kind == WorkKind::ToggleApprovalTakeover || res->kind == WorkKind::ToggleDetailedLogs ||
+            res->kind == WorkKind::ToggleProtectedDelegation || res->kind == WorkKind::ToggleDestructiveFuse ||
+            res->kind == WorkKind::ToggleUnattendedMode || res->kind == WorkKind::ServiceEnsure ||
+            res->kind == WorkKind::CompactLogs || res->kind == WorkKind::InstallOrRepair || res->kind == WorkKind::LaunchAntigravity) {
+            g_app.busyAction = false;
+        }
         if (res->kind == WorkKind::ToggleApprovalTakeover) {
             g_app.busyAction = false;
             g_app.busyTakeover = false;
@@ -3375,6 +3484,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 MessageBoxW(hwnd, res->message.c_str(), L"高危递归删除设置失败", MB_OK | MB_ICONERROR);
             }
+        } else if (res->kind == WorkKind::ToggleUnattendedMode) {
+            g_app.busyAction = false;
+            g_app.busyUnattendedMode = false;
+            ++g_app.state.unattendedModeRevision;
+            if (res->ok) {
+                g_app.state.unattendedMode = res->targetUnattendedMode;
+                SyncControlsToUi();
+            } else {
+                SyncControlsToUi();
+                if (res->unattendedModeSyncFailed) {
+                    g_app.unattendedModeRefreshPending = true;
+                    if (TakeUnattendedModeRefresh()) StartRefreshWorker(false, false, true);
+                }
+                MessageBoxW(hwnd, res->message.c_str(), L"无人值守设置失败", MB_OK | MB_ICONERROR);
+            }
         } else if (res->kind == WorkKind::ToggleProtectedDelegation) {
             if (res->ok) {
                 g_app.state.delegateProtectedPaths = res->targetProtectedDelegation;
@@ -3384,6 +3508,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 MessageBoxW(hwnd, res->message.c_str(), L"受保护目录设置失败", MB_OK | MB_ICONERROR);
             }
         } else if (res->kind == WorkKind::LaunchAntigravity) {
+            SyncControlsToUi();
             if (res->ok) StartRefreshWorker(false, false, true);
             else MessageBoxW(hwnd, L"无法启动 Antigravity.exe，请检查文件路径和权限。", L"启动失败", MB_OK | MB_ICONERROR);
         } else if (res->kind == WorkKind::CheckAndMaybeUpdate || res->kind == WorkKind::DownloadUpdate) {
@@ -3443,6 +3568,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 res->snapshot.enableDestructiveCommandFuse = g_app.state.enableDestructiveCommandFuse;
                 res->snapshot.destructiveFuseRevision = g_app.state.destructiveFuseRevision;
             }
+            if (g_app.busyUnattendedMode || res->snapshot.unattendedModeRevision != g_app.state.unattendedModeRevision) {
+                res->snapshot.unattendedMode = g_app.state.unattendedMode;
+                res->snapshot.unattendedModeRevision = g_app.state.unattendedModeRevision;
+            }
             g_app.state = std::move(res->snapshot);
             g_app.state.updateAvailable = updAvail;
             g_app.state.updateDownloaded = updDl;
@@ -3451,6 +3580,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_app.state.downloadedZipPath = dlZip;
             SyncControlsToUi();
             if (TakeDestructiveFuseRefresh()) StartRefreshWorker(false, false, true);
+            if (TakeUnattendedModeRefresh()) StartRefreshWorker(false, false, true);
             if (TakeStartupUpdateCheck(res->kind)) StartCheckUpdateWorker(true);
             if (res->kind == WorkKind::CompactLogs || res->kind == WorkKind::InstallOrRepair)
                 StartStatsWorker();
@@ -3535,7 +3665,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SendMessageW(g_app.comboEffort, CB_SHOWDROPDOWN, FALSE, 0);
                 HWND focused = GetFocus();
                 for (HWND child : {g_app.comboModel, g_app.comboEffort, g_app.btnModels, g_app.chkDetailedLogs,
-                                   g_app.btnOpenLogs, g_app.btnCompactLogs, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse,
+                                   g_app.btnOpenLogs, g_app.btnCompactLogs, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse, g_app.chkUnattendedMode,
                                    g_app.chkAutostart, g_app.chkAutoUpdate, g_app.btnCheckUpdate}) {
                     if (focused && (focused == child || IsChild(child, focused))) {
                         SetFocus(g_app.btnPreferences);
@@ -3578,6 +3708,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case ID_CHK_DESTRUCTIVE_FUSE:
             StartDestructiveFuseWorker(!g_app.state.enableDestructiveCommandFuse);
+            break;
+        case ID_CHK_UNATTENDED_MODE:
+            StartUnattendedModeWorker(!g_app.state.unattendedMode);
             break;
         case ID_CHK_AUTOSTART: {
             std::lock_guard<std::mutex> lk(g_app.cfgMutex);

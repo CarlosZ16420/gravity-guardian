@@ -70,7 +70,7 @@ public static class ReviewContext
             copy.Remove("original_content");copy.Remove("host_metadata");
             return (JsonNode)copy;
         }).ToArray());
-        var states=ReviewAdapter.FileStates(action,true);var rules=ReadRules(workspace,cwd,args,states);
+        var states=ReviewAdapter.FileStates(action,true,ConversationScratchRoot(path));var rules=ReadRules(workspace,cwd,args,states);
         var authorizationRevision=Json.Hash(ReviewAdapter.Canonical(new JsonArray(modelUsers.Select(r=>(JsonNode)new JsonObject{
             ["content"]=r!["content"]?.DeepClone(),["truncation"]=r["truncation"]?.DeepClone()}).ToArray())));
         var effectiveKnownPermissions=permissions.DeepClone().AsObject();effectiveKnownPermissions.Remove("sources");
@@ -127,6 +127,20 @@ public static class ReviewContext
             }
         }
         return result;
+    }
+    // Called only after ValidateTranscriptPath establishes this conversation's ownership.
+    private static string? ConversationScratchRoot(string validatedTranscriptPath)
+    {
+        var logs=Path.GetDirectoryName(Path.GetFullPath(validatedTranscriptPath))!;
+        var conversationRoot=Path.GetFullPath(Path.Combine(logs,"..",".."));
+        var scratch=Path.Combine(conversationRoot,"scratch");
+        try
+        {
+            if(!Directory.Exists(scratch))return null;
+            ValidateComponents(scratch);
+            return scratch;
+        }
+        catch(Exception e)when(e is IOException or UnauthorizedAccessException or InvalidDataException){return null;}
     }
     public static void ValidateTranscriptPath(string path,string conversation,string[] roots)
     {

@@ -22,9 +22,23 @@ BOOL TestShellNotifyIconW(DWORD action, PNOTIFYICONDATAW data) {
 UINT testLayoutDpi = 0;
 UINT TestGetDpiForWindow(HWND hwnd) { return testLayoutDpi ? testLayoutDpi : GetDpiForWindow(hwnd); }
 #define GetDpiForWindow TestGetDpiForWindow
+// Observe the destination during background painting, not only the finished
+// screenshot: an intermediate blank frame is the hover flicker regression.
+HDC testDrawTarget = nullptr;
+POINT testDrawProbe{};
+COLORREF testDrawInitialPixel = CLR_INVALID;
+bool testSawIntermediateFrame = false;
+int TestFillRect(HDC hdc, const RECT* bounds, HBRUSH brush) {
+    const int result = FillRect(hdc, bounds, brush);
+    if (testDrawTarget && GetPixel(testDrawTarget, testDrawProbe.x, testDrawProbe.y) != testDrawInitialPixel)
+        testSawIntermediateFrame = true;
+    return result;
+}
+#define FillRect TestFillRect
 #define wWinMain PanelApplicationEntry
 #include "../src/AgApproval.Panel/main.cpp"
 #undef wWinMain
+#undef FillRect
 #undef Shell_NotifyIconW
 #undef GetDpiForWindow
 #undef MessageBoxW
@@ -323,7 +337,8 @@ int wmain(int argc, wchar_t** argv) {
     SyncControlsToUi();
     check(!(GetWindowLongPtrW(g_app.comboModel, GWL_STYLE) & WS_VISIBLE) &&
           !(GetWindowLongPtrW(g_app.comboEffort, GWL_STYLE) & WS_VISIBLE) &&
-          !(GetWindowLongPtrW(g_app.chkDestructiveFuse, GWL_STYLE) & WS_VISIBLE), "collapsed preferences hide reviewer and fuse controls");
+          !(GetWindowLongPtrW(g_app.chkDestructiveFuse, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.chkUnattendedMode, GWL_STYLE) & WS_VISIBLE), "collapsed preferences hide reviewer and preference controls");
     g_app.preferencesOpen = true;
     SyncControlsToUi();
     {
@@ -444,7 +459,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto destructiveFuseRect = rect(g_app.chkDestructiveFuse);
     const auto autostartRect = rect(g_app.chkAutostart);
     check(openLogsRect.bottom < protectedDelegationRect.top && protectedDelegationRect.bottom < destructiveFuseRect.top &&
-          destructiveFuseRect.bottom < autostartRect.top,
+          destructiveFuseRect.bottom < rect(g_app.chkUnattendedMode).top && rect(g_app.chkUnattendedMode).bottom < autostartRect.top,
           "protected-path and destructive-fuse checkboxes fit cleanly between log actions and autostart");
     check(RuntimeState{}.enableDestructiveCommandFuse, "destructive fuse defaults to enabled");
     GetWindowTextW(g_app.chkDestructiveFuse, name, static_cast<int>(std::size(name)));
@@ -513,6 +528,92 @@ int wmain(int argc, wchar_t** argv) {
         check(!TakeDestructiveFuseRefresh(), "fuse refresh waits for the active refresh to finish");
         g_app.busyRefresh = false;
         check(TakeDestructiveFuseRefresh() && !TakeDestructiveFuseRefresh(), "fuse failure refresh is consumed exactly once");
+        g_app.state = saved;
+        SyncControlsToUi();
+    }
+
+    check(!RuntimeState{}.unattendedMode, "unattended mode defaults to disabled");
+    {
+        const auto revision = g_app.state.unattendedModeRevision;
+        g_app.busyAction = true;
+        SyncControlsToUi();
+        check(!IsWindowEnabled(g_app.chkUnattendedMode) && !IsWindowEnabled(g_app.chkDestructiveFuse) &&
+              !IsWindowEnabled(g_app.chkDetailedLogs) && !IsWindowEnabled(g_app.chkProtectedDelegation), "shared action slot disables all action checkboxes");
+        StartUnattendedModeWorker(true);
+        check(!g_app.busyUnattendedMode && g_app.state.unattendedModeRevision == revision, "conflicting unattended worker leaves mutation state unchanged");
+        g_app.busyAction = false;
+        SyncControlsToUi();
+        check(IsWindowEnabled(g_app.chkUnattendedMode) && IsWindowEnabled(g_app.chkDestructiveFuse) &&
+              IsWindowEnabled(g_app.chkDetailedLogs) && IsWindowEnabled(g_app.chkProtectedDelegation), "shared action slot release re-enables checkboxes");
+    }
+    GetWindowTextW(g_app.chkUnattendedMode, name, static_cast<int>(std::size(name)));
+    check(std::wstring(name) == L"无人值守", "unattended mode label");
+    {
+        const auto saved = g_app.state;
+        auto deliver = [&](WorkResult result) {
+            SendMessageW(hwnd, WM_APP_WORK_DONE, 0, reinterpret_cast<LPARAM>(new WorkResult(std::move(result))));
+        };
+        auto snapshot = [&]() {
+            WorkResult result;
+            result.kind = WorkKind::RefreshAll;
+            result.ok = true;
+            result.snapshot = g_app.state;
+            return result;
+        };
+        auto reply = [&](const char* json) {
+            CommandResult cr;
+            cr.started = true;
+            cr.stdoutUtf8 = json;
+            WorkResult result;
+            result.kind = WorkKind::ToggleUnattendedMode;
+            result.targetUnattendedMode = true;
+            ReadUnattendedModeResult(cr, result);
+            return result;
+        };
+        auto offline = reply(R"({"ok":true,"persisted":true,"serviceRunning":false,"liveUpdated":false})");
+        auto live = reply(R"({"ok":true,"persisted":true,"serviceRunning":true,"liveUpdated":true})");
+        auto unsynced = reply(R"({"ok":true,"persisted":true,"serviceRunning":true,"liveUpdated":false})");
+        check(offline.ok && live.ok && !offline.unattendedModeSyncFailed && !live.unattendedModeSyncFailed &&
+              !unsynced.ok && unsynced.unattendedModeSyncFailed &&
+              unsynced.message == L"配置已保存，但未能实时同步到运行中的服务，请稍后重试或重启服务", "unattended offline and live outcomes");
+        check(!reply("{}").ok && !reply("invalid").ok &&
+              !reply(R"({"ok":true,"persisted":true,"liveUpdated":false})").ok, "unattended malformed output rejected");
+        g_app.state.unattendedMode = false;
+        auto stale = snapshot();
+        ++g_app.state.unattendedModeRevision;
+        g_app.busyUnattendedMode = true;
+        auto inFlight = snapshot();
+        inFlight.snapshot.unattendedMode = true;
+        deliver(std::move(inFlight));
+        check(!g_app.state.unattendedMode && !IsWindowEnabled(g_app.chkUnattendedMode), "unattended busy state resists refresh");
+        const auto revision = g_app.state.unattendedModeRevision;
+        g_app.busyAction = true;
+        deliver(std::move(offline));
+        check(g_app.state.unattendedMode && g_app.state.unattendedModeRevision == revision + 1 &&
+              !g_app.busyAction && !g_app.busyUnattendedMode, "offline unattended save applied");
+        deliver(std::move(stale));
+        check(g_app.state.unattendedMode && g_app.state.unattendedModeRevision == revision + 1, "stale unattended refresh rejected");
+        auto fresh = snapshot();
+        fresh.snapshot.unattendedMode = false;
+        deliver(std::move(fresh));
+        check(!g_app.state.unattendedMode, "fresh unattended service state applied");
+        const auto messages = testMessageBoxCount;
+        g_app.busyRefresh = true;
+        deliver(std::move(unsynced));
+        check(!g_app.state.unattendedMode && testMessageBoxCount == messages + 1 &&
+              testMessageBoxText.find(L"配置已保存，但未能实时同步") != std::wstring::npos && g_app.unattendedModeRefreshPending,
+              "unattended sync failure warns and queues refresh");
+        check(!TakeUnattendedModeRefresh(), "unattended refresh waits");
+        g_app.busyRefresh = false;
+        check(TakeUnattendedModeRefresh() && !TakeUnattendedModeRefresh(), "unattended refresh consumed once");
+        g_app.state.serviceRunning = true;
+        g_app.state.takeoverEnabled = true;
+        g_app.state.updateAvailable = false;
+        g_app.state.detailedLogs = false;
+        g_app.state.guardianAuthStatus = L"credentials_found";
+        g_app.state.unattendedMode = true;
+        UpdateTrayAppearance();
+        check(std::wstring(g_app.nid.szTip).find(L"无人值守已开启") != std::wstring::npos, "tray displays unattended mode");
         g_app.state = saved;
         SyncControlsToUi();
     }
@@ -659,10 +760,87 @@ int wmain(int argc, wchar_t** argv) {
         check(rect(g_app.chkProtectedDelegation).bottom < fuseRect.top && fuseRect.bottom < rect(g_app.chkAutostart).top &&
               fuseText.cx + Scale(hwnd, 28) <= fuseRect.right - fuseRect.left,
               dpi == 96 ? "100% destructive fuse label fits without overlap" : "150% destructive fuse label fits without overlap");
+        HDC unattendedDc = GetDC(g_app.chkUnattendedMode);
+        auto oldUnattendedFont = SelectObject(unattendedDc, g_app.fontRegular);
+        SIZE unattendedText{};
+        GetWindowTextW(g_app.chkUnattendedMode, name, static_cast<int>(std::size(name)));
+        GetTextExtentPoint32W(unattendedDc, name, static_cast<int>(wcslen(name)), &unattendedText);
+        SelectObject(unattendedDc, oldUnattendedFont);
+        ReleaseDC(g_app.chkUnattendedMode, unattendedDc);
+        auto unattendedRect = rect(g_app.chkUnattendedMode);
+        check(fuseRect.bottom < unattendedRect.top && unattendedRect.bottom < rect(g_app.chkAutostart).top &&
+              unattendedText.cx + Scale(hwnd, 28) <= unattendedRect.right - unattendedRect.left,
+              dpi == 96 ? "100% unattended label fits without overlap" : "150% unattended label fits without overlap");
         SetPanelScroll(Scale(hwnd, PanelLayout{}.height));
         GetClientRect(hwnd, &client);
         check(rect(g_app.btnCheckUpdate).bottom <= client.bottom,
               dpi == 96 ? "100% scrolling reaches preference footer" : "150% scrolling reaches preference footer");
+
+        HDC frameDc = CreateCompatibleDC(nullptr);
+        HDC screenDc = GetDC(hwnd);
+        const int frameWidth = Scale(hwnd, kPanelWidth) + 8;
+        const int frameHeight = Scale(hwnd, 36) + 8;
+        HBITMAP frameBitmap = CreateCompatibleBitmap(screenDc, frameWidth, frameHeight);
+        ReleaseDC(hwnd, screenDc);
+        auto oldBitmap = SelectObject(frameDc, frameBitmap);
+        HBRUSH sentinelBrush = CreateSolidBrush(RGB(255, 0, 255));
+        const RECT frameBounds{0, 0, frameWidth, frameHeight};
+        bool noErase = true, atomicFrames = true, completeFrames = true, hoverTracking = true;
+        const auto savedState = g_app.state;
+        const bool savedAutostart = g_app.cfg.autostart, savedAutoUpdate = g_app.cfg.autoUpdate;
+        // Include all six preference checkboxes and representative other button
+        // types, since they share the same hover and owner-draw path.
+        for (HWND control : {g_app.chkDetailedLogs, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse,
+                             g_app.chkUnattendedMode, g_app.chkAutostart, g_app.chkAutoUpdate,
+                             g_app.btnApprovalTakeover, g_app.btnPreferences, g_app.btnRefresh}) {
+            RECT bounds{};
+            GetClientRect(control, &bounds);
+            FillRect(frameDc, &frameBounds, sentinelBrush);
+            noErase = SendMessageW(control, WM_ERASEBKGND, reinterpret_cast<WPARAM>(frameDc), 0) != 0 &&
+                GetPixel(frameDc, 0, 0) == RGB(255, 0, 255) && noErase;
+            for (bool checked : {false, true}) {
+                g_app.state.detailedLogs = g_app.state.delegateProtectedPaths =
+                    g_app.state.enableDestructiveCommandFuse = g_app.state.unattendedMode = checked;
+                g_app.state.takeoverEnabled = checked;
+                g_app.cfg.autostart = g_app.cfg.autoUpdate = checked;
+                for (UINT state : {0u, static_cast<UINT>(ODS_SELECTED), static_cast<UINT>(ODS_FOCUS), static_cast<UINT>(ODS_DISABLED)}) {
+                    for (bool hover : {true, false, true, false}) {
+                        SendMessageW(control, hover ? WM_MOUSEMOVE : WM_MOUSELEAVE, 0, MAKELPARAM(2, 2));
+                        hoverTracking = (g_app.hoveredControl == (hover ? control : nullptr)) && hoverTracking;
+                        DRAWITEMSTRUCT item{};
+                        item.CtlType = ODT_BUTTON;
+                        item.CtlID = GetDlgCtrlID(control);
+                        item.itemAction = ODA_DRAWENTIRE;
+                        item.itemState = state;
+                        item.hwndItem = control;
+                        item.hDC = frameDc;
+                        item.rcItem = bounds;
+                        OffsetRect(&item.rcItem, 3, 4);
+                        FillRect(frameDc, &frameBounds, sentinelBrush);
+                        testDrawTarget = frameDc;
+                        testDrawProbe = {item.rcItem.left, item.rcItem.top};
+                        testDrawInitialPixel = GetPixel(frameDc, testDrawProbe.x, testDrawProbe.y);
+                        testSawIntermediateFrame = false;
+                        SendMessageW(hwnd, WM_DRAWITEM, item.CtlID, reinterpret_cast<LPARAM>(&item));
+                        testDrawTarget = nullptr;
+                        atomicFrames = !testSawIntermediateFrame && atomicFrames;
+                        completeFrames = GetPixel(frameDc, testDrawProbe.x, testDrawProbe.y) == RGB(255, 255, 255) &&
+                            GetPixel(frameDc, 0, 0) == RGB(255, 0, 255) && completeFrames;
+                    }
+                }
+            }
+        }
+        g_app.state = savedState;
+        g_app.cfg.autostart = savedAutostart;
+        g_app.cfg.autoUpdate = savedAutoUpdate;
+        DeleteObject(sentinelBrush);
+        SelectObject(frameDc, oldBitmap);
+        DeleteObject(frameBitmap);
+        DeleteDC(frameDc);
+        check(noErase, dpi == 96 ? "100% owner-drawn controls skip separate background erasure" : "150% owner-drawn controls skip separate background erasure");
+        check(atomicFrames && completeFrames && hoverTracking,
+              dpi == 96 ? "100% hover, leave, checked, pressed, focus and disabled frames appear without intermediate clearing" :
+                          "150% hover, leave, checked, pressed, focus and disabled frames appear without intermediate clearing");
     }
     testLayoutDpi = 0;
     RECT restored{}; GetWindowRect(hwnd, &restored);

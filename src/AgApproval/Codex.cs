@@ -16,6 +16,34 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
     private int waiting;
     internal static bool ShouldEscalateAuthorizedDenial(Settings settings, GateResponse result) =>
         result.Decision == "deny" && settings.EscalateAuthorizedDenials && result.UserAuthorization is ("high" or "medium");
+    internal Func<Task>? AfterCompletedAuditAsync { get; set; }
+    internal static GateResponse ApplyUnattendedMode(Settings settings, GateResponse result) => ApplyUnattendedMode(settings.UnattendedMode, result);
+    internal static GateResponse ApplyUnattendedMode(bool unattended, GateResponse result) =>
+        !unattended ? result : result.Decision is "force_ask" or "ask"
+            ? GateResponse.UnattendedDenial(result)
+            : result.NativeApprovalHandoff is { } handoff ? GateResponse.UnattendedDenial(handoff) : result;
+
+    internal static string ClassifyDecisionSource(GateResponse result, bool guardianReviewed = false)
+    {
+        var code = result.OriginalReasonCode ?? result.ReasonCode;
+        var decision = result.OriginalDecision ?? result.Decision;
+        return code is "cmd_recursive_delete" or "dynamic_recursive_delete" or "disk_root_recursive_delete" ? "local_fuse"
+            : guardianReviewed || result.DecisionSource == "guardian" ? "guardian"
+            : code is "duplicate_policy_denial" or "policy_denied_user_authorized" ? "recorded_guardian"
+            : code == "host_protected_redirect" ? "host_redirect"
+            : decision == "ask" ? "native_ask"
+            : code == "native_delegation" ? "native_delegation" : "bridge";
+    }
+
+    internal static async Task AuditUnattendedOverrideAsync(Settings settings, GateResponse result)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        await Audit.TryAppendAsync(settings, new { at = DateTimeOffset.UtcNow, @event = "review_unattended_override", requestId = result.RequestId,
+            status = result.Status, decision = result.Decision, hookDecision = result.Decision,
+            decisionSource = ClassifyDecisionSource(result), reasonCode = result.ReasonCode,
+            originalDecision = result.OriginalDecision, originalReasonCode = result.OriginalReasonCode,
+            unattendedMode = true, reason = result.Reason }, deadline.Token);
+    }
 
     public async Task<GateResponse> ReviewAsync(JsonNode payload, CancellationToken ct)
     {
@@ -31,6 +59,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
         string phase = "context";
         long? queueMs = null, contextReadyMs = null, assessmentReadyMs = null;
         ReviewRoute? route = null;
+        GateResponse? fallbackHandoff = null;
         bool modelInvoked=false;
         long? reviewerStartedMs=null,reviewerMs=null;
         object? guardState=null;
@@ -67,6 +96,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
                 contextReadyMs = watch.ElapsedMilliseconds;
                 actionHash = fallback.Value.ActionHash;
                 route = fallback.Value.Route;
+                fallbackHandoff = fallback.Value.Handoff;
             }
             if(route != null && (settings.DetailedLogsActive || route.Route != "native"))
                 await Audit.TryAppendAsync(settings,new {at=DateTimeOffset.UtcNow,@event="review_route",requestId=id,
@@ -101,7 +131,13 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
             if(input!=null && settings.DetailedLogsActive)
                 await Audit.TryAppendAsync(settings,new { at=DateTimeOffset.UtcNow, @event="review_context",requestId=id,actionHash,model=route?.Route=="model"?selection.Model:null,effort=route?.Route=="model"?selection.Effort:null,policyHash=policy.NativeHash,adapterInstructionHash=ReviewAdapter.Hash,reviewInput=JsonNode.Parse(input.Prompt),sourceUserRecords=input.SourceUserRecords },deadline.Token);
             if(route == null) { /* result already assigned by a local redirect or fuse */ }
-            else if(route.Route=="native") result=GateResponse.Delegate(id,actionHash,route);
+            else if(route.Route=="native")
+            {
+                var document = input == null ? null : JsonNode.Parse(input.Prompt)!;
+                result=GateResponse.Delegate(id,actionHash,route) with { NativeApprovalHandoff = document == null
+                    ? fallbackHandoff is { } handoff ? handoff with { RequestId = id } : null
+                    : NativeApproval.Handoff(id, actionHash, input!.Tool, document["planned_action"]!["toolCall"]!["args"]!.AsObject(), input.Cwd, document["permission_context"]!) };
+            }
             else
             {
                 var modelInput=input??throw new InvalidDataException("Missing review input");
@@ -176,16 +212,25 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
             if (acquired) serial.Release();
             if (queued) Interlocked.Decrement(ref waiting);
         }
+        bool unattended = settings.UnattendedMode;
+        result = ApplyUnattendedMode(unattended, result);
+        result = result with { DecisionSource = ClassifyDecisionSource(result, policyResult != null) };
+        var effectiveReasonCode = result.OriginalReasonCode ?? result.ReasonCode;
         reviewerMs??=reviewerStartedMs.HasValue?watch.ElapsedMilliseconds-reviewerStartedMs:null;
+        // The unattended directive is already retained in reason. Avoid duplicating it
+        // in compact logs; the actual hook response and detailed audit keep the full text.
+        object completedHookResponse = result.OriginalDecision != null && !settings.DetailedLogsActive
+            ? new { decision = result.Decision } : result.HookOutput;
         // Record the candidate, then validate evidence after the final asynchronous write.
         var record = new { at = DateTimeOffset.UtcNow, @event="review_completed",requestId = id, actionHash, conversationId = input?.Conversation??Json.Text(payload,"conversationId"),
-            tool = input?.Tool??Json.Text(payload["toolCall"],"name"), stepIdx=payload["stepIdx"]?.DeepClone(),status = result.Status,decision=result.Decision,reason=result.Reason,reasonCode=result.ReasonCode,assessmentText,hookResponse=result.HookOutput, policyHash = policy.NativeHash, evidenceHash = input?.EvidenceHash,
+            tool = input?.Tool??Json.Text(payload["toolCall"],"name"), stepIdx=payload["stepIdx"]?.DeepClone(),status = result.Status,decision=result.Decision,reason=result.Reason,reasonCode=result.ReasonCode,assessmentText,hookResponse=completedHookResponse, policyHash = policy.NativeHash, evidenceHash = input?.EvidenceHash,
             actionFingerprint=input?.ActionFingerprint,authorizationRevision=input?.AuthorizationRevision,evidenceRevision=input?.EvidenceRevision,bindingHash=input?.BindingHash,
             materialRevision=input?.MaterialRevision,authorizationSources=input?.AuthorizationSources,nativeSegment=input?.NativeSegment,
             inputVersion=ReviewAdapter.InputVersion,adapterVersion=ReviewAdapter.Version,adapterInstructionHash=ReviewAdapter.Hash,transportVersion=ReviewAdapter.TransportVersion,
             reviewerInvoked=modelInvoked,modelCallEvidence=assessmentText!=null,reviewerMs,reviewMs=reviewerMs,guardState,
-            decisionSource=result.ReasonCode is "cmd_recursive_delete" or "dynamic_recursive_delete" or "disk_root_recursive_delete"?"local_fuse":policyResult!=null?"guardian":result.ReasonCode is "duplicate_policy_denial" or "policy_denied_user_authorized"?"recorded_guardian":result.ReasonCode=="host_protected_redirect"?"host_redirect":route?.Route=="native"?"native_delegation":result.Decision=="ask"?"native_ask":"bridge",
-            verdict=policyResult?.Decision=="auto_approve"?"allow":policyResult?.Decision??(result.ReasonCode is "duplicate_policy_denial" or "policy_denied_user_authorized"?"deny":null),
+            decisionSource=ClassifyDecisionSource(result),
+            verdict=policyResult?.Decision=="auto_approve"?"allow":policyResult?.Decision??(effectiveReasonCode is "duplicate_policy_denial" or "policy_denied_user_authorized"?"deny":null),
+            unattendedMode=unattended,originalDecision=result.OriginalDecision,originalReasonCode=result.OriginalReasonCode,
             hookDecision=result.Decision,rawErrorKind=failure?["rawErrorKind"],httpStatus=failure?["httpStatus"],
             retryable=failure?["retryable"],retryAfterMs=failure?["retryAfterMs"],
             model = route?.Route=="model"?selection.Model:null, effort = route?.Route=="model"?selection.Effort:null,
@@ -193,6 +238,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
             reviewTimeoutSeconds = settings.ReviewTimeoutSeconds, elapsedMs = watch.ElapsedMilliseconds };
         using(var completedAuditDeadline=new CancellationTokenSource(TimeSpan.FromMilliseconds(500)))
             await Audit.TryAppendAsync(settings, record, completedAuditDeadline.Token);
+        if (AfterCompletedAuditAsync != null) await AfterCompletedAuditAsync();
         if(result.Decision is "allow" or "auto_approve" or "ask"||result.Decision=="force_ask"&&(modelInvoked||result.ReasonCode=="policy_denied_user_authorized"))
         {
             // The audit write is itself a wait; revocations arriving during it also invalidate approval.
@@ -220,6 +266,12 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
         }
         if(input!=null&&(result.ReasonCode is "action_invalidated" or "action_mismatch" or "audit_failed")&&!deadline.IsCancellationRequested)
             await InvalidateAsync(input);
+        var finalResult = ApplyUnattendedMode(settings, result);
+        if (!ReferenceEquals(finalResult, result))
+        {
+            result = finalResult;
+            await AuditUnattendedOverrideAsync(settings, result);
+        }
         return result;
     }
     private static bool IsOversizedSingleRequest(Exception e,string? tool)=>
@@ -230,7 +282,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
             or "Overlapping native tool proposals cannot be uniquely bound"
             or "Current request cannot be uniquely bound to the active native segment"
             or "No authenticated user task in transcript";
-    private static async Task<(string ActionHash,ReviewRoute Route)?> TryEvaluateFallbackNativeRouteAsync(JsonNode payload,Settings settings,CancellationToken ct)
+    private static async Task<(string ActionHash,ReviewRoute Route,GateResponse? Handoff)?> TryEvaluateFallbackNativeRouteAsync(JsonNode payload,Settings settings,CancellationToken ct)
     {
         if(payload["toolCall"] is not JsonObject call||Json.Text(call,"name") is not string tool||call["args"] is not JsonObject args)return null;
         if(Json.Text(payload,"conversationId") is not string conversation||!Guid.TryParse(conversation,out _))return null;
@@ -246,7 +298,8 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
         var permissions=PermissionSnapshot.Read(settings,workspace);
         var workspaces=workspace.Select(w=>w!.GetValue<string>()).ToArray();
         var route=await ReviewRouting.EvaluateRawAsync(tool,conversation,cwd,workspaces,args,permissions,settings,ct);
-        return (Json.Hash(ReviewAdapter.Canonical(action)+ReviewAdapter.Canonical(permissions)),route);
+        var hash = Json.Hash(ReviewAdapter.Canonical(action)+ReviewAdapter.Canonical(permissions));
+        return (hash, route, NativeApproval.Handoff("", hash, tool, args, cwd, permissions));
     }
     private async Task InvalidateAsync(ReviewInput? input)
     {

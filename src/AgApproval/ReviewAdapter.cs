@@ -43,23 +43,38 @@ public static class ReviewAdapter
         if(Json.Text(call,"name")=="run_command") { args.Remove("toolSummary"); args.Remove("WaitMsBeforeAsync"); }
         return identity;
     }
-    public static JsonArray FileStates(JsonObject action,bool includeScriptText=false)
+    public static JsonArray FileStates(JsonObject action,bool includeScriptText=false,string? conversationScratchRoot=null)
     {
         var args=action["toolCall"]!["args"]!;var cwd=Json.Text(action,"cwd")!;
         var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var textInputs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach(var key in new[]{"Path","AbsolutePath","TargetFile"})
             if(Json.Text(args,key) is string p && Path.IsPathFullyQualified(p)) paths.Add(Path.GetFullPath(p));
         var command=Json.Text(args,"CommandLine");
-        if(command!=null) foreach(Match match in Regex.Matches(command,"(?:[\"'](?<p>[^\"'\\r\\n]+\\.(?:ps1|mjs|cjs|js|py|sh|bat|cmd))[\"']|(?<p>[^\\s\"'`;|<>]+\\.(?:ps1|mjs|cjs|js|py|sh|bat|cmd)))(?=\\s|$|[\"'])",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant))
+        if(command!=null) foreach(Match match in CommandFileReference.Matches(command))
         {
-            var p=match.Groups["p"].Value;
-            if(!p.Contains('$')&&!p.Contains('`')) paths.Add(Path.GetFullPath(p,cwd));
+            if(!match.Groups["quoted"].Success){AddReference(match.Groups["p"].Value,match.Index);continue;}
+            var quoted=match.Groups["quoted"].Value;
+            if(quoted.Contains('$')||quoted.Contains('`'))continue;
+            if(IsStandaloneQuotedFile(quoted,cwd))AddReference(quoted,match.Index);
+            else foreach(Match embedded in EmbeddedBriefReference.Matches(quoted))
+                AddReference(embedded.Groups["p"].Value,match.Index);
+        }
+        void AddReference(string p,int commandStart)
+        {
+            bool text=IsTextBrief(p);
+            if(!text&&!IsScriptPath(p))return;
+            // Embedded references inherit the outer argument's output-target status.
+            if(text&&command!=null&&IsOutputTarget(command,commandStart))return;
+            if(!TryResolveFullPath(p,cwd,out var full))return;
+            paths.Add(full);
+            if(text)textInputs.Add(full);
         }
         var roots=action["workspacePaths"]!.AsArray().Select(w=>Path.GetFullPath(w!.GetValue<string>())).ToArray();
         var states = new JsonArray();
         var seen = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
         var dependencies = new Queue<(string Path, string From)>();
-        int remainingBytes = 64 * 1024, remainingScripts = 8;
+        int remainingBytes = 64 * 1024, remainingFiles = 8;
         foreach (var path in paths.Order(StringComparer.OrdinalIgnoreCase))
             Capture(path, null, includeScriptText && command != null);
         while (dependencies.TryDequeue(out var dependency))
@@ -68,13 +83,19 @@ public static class ReviewAdapter
 
         void Capture(string path, string? from, bool includeText)
         {
-            var state = FileState(path, includeText && remainingScripts > 0
-                && roots.Any(root => IsSnapshotPath(root, path)), remainingBytes);
+            bool textBrief = textInputs.Contains(path);
+            bool workspaceSnapshot = roots.Any(root => IsSnapshotPath(root, path, textBrief));
+            string? source = workspaceSnapshot ? textBrief ? "workspace_text_snapshot" : "workspace_script_snapshot"
+                : textBrief && conversationScratchRoot != null && IsSnapshotPath(conversationScratchRoot, path, true)
+                    ? "conversation_scratch_text_snapshot" : null;
+            var state = FileState(path, includeText && remainingFiles > 0 && source != null, remainingBytes);
             if (from != null) state["referenced_by"] = from;
             states.Add(state);
             if (Json.Text(state, "content") is not string script) return;
-            remainingScripts--;
+            remainingFiles--;
             remainingBytes -= System.Text.Encoding.UTF8.GetByteCount(script);
+            state["content_source"] = source;
+            if (textBrief) return;
             if (Path.GetExtension(path).ToLowerInvariant() is not (".ps1" or ".psm1"))
             {
                 state["dependency_coverage"] = "unknown_for_this_language";
@@ -110,25 +131,55 @@ public static class ReviewAdapter
                 try { ReviewContext.ValidateComponents(full); }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { return false; }
                 if (new FileInfo(full).Length > 32 * 1024 * 1024) return false;
-                if (dependencies.Count >= remainingScripts) return false;
+                if (dependencies.Count >= remainingFiles) return false;
                 seen.Add(full);
                 dependencies.Enqueue((full, path));
                 return true;
             }
         }
     }
+    private static readonly Regex CommandFileReference = new(
+        """(?:"(?<quoted>[^"\r\n]*)"|'(?<quoted>[^'\r\n]*)'|(?:^|(?<=[\s(<>|;&]))(?<p>[^\s"'`;|<>()]+\.(?:ps1|psm1|mjs|cjs|js|py|sh|bat|cmd|md|txt))(?=\s|$|[;|<>)]))""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex EmbeddedBriefReference = new(
+        """(?:^|(?<=\s))(?:"(?<p>[^"\r\n]+\.(?:md|txt))"|'(?<p>[^'\r\n]+\.(?:md|txt))'|(?<p>(?:[A-Za-z]:[\\/])?[^\s"'`$;|<>():,!?\[\]。，；]+\.(?:md|txt)))(?=$|[\s.,:;!?)\]。，；])""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static bool IsTextBrief(string path) => Path.GetExtension(path).ToLowerInvariant() is ".md" or ".txt";
+    private static bool IsScriptPath(string path) => Path.GetExtension(path).ToLowerInvariant() is
+        ".ps1" or ".psm1" or ".mjs" or ".cjs" or ".js" or ".py" or ".sh" or ".bat" or ".cmd";
+    private static bool IsStandaloneQuotedFile(string p,string cwd)
+    {
+        if(!IsTextBrief(p))return IsScriptPath(p);
+        if(!TryResolveFullPath(p,cwd,out var full))return false;
+        // Preserve existing quoted paths with spaces before considering embedded prose references.
+        if(File.Exists(full))return true;
+        if(EmbeddedBriefReference.Matches(p).Count>1)return false;
+        return !p.Any(char.IsWhiteSpace)||Path.IsPathFullyQualified(p)
+            ||p.StartsWith("./",StringComparison.Ordinal)||p.StartsWith(".\\",StringComparison.Ordinal)
+            ||p.StartsWith("../",StringComparison.Ordinal)||p.StartsWith("..\\",StringComparison.Ordinal);
+    }
+    private static bool TryResolveFullPath(string p,string cwd,out string full)
+    {
+        full="";
+        if(p.Contains('$')||p.Contains('`'))return false;
+        try{full=Path.GetFullPath(p,cwd);return true;}
+        catch(Exception e)when(e is ArgumentException or NotSupportedException or PathTooLongException){return false;}
+    }
+    private static bool IsOutputTarget(string command, int pathStart) => Regex.IsMatch(command[..pathStart],
+        @"(?:^|[\s;|&])(?:(?:-o|--output|--output-last-message|--out)\s*=?|(?:Out-File|Set-Content)(?:\s+-(?:FilePath|LiteralPath|Path))?)\s*$|>{1,2}\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex PowerShellDependency = new(
         """^\s*(?:[.&]\s+|Import-Module\s+(?:-Name\s+)?)(?:(?<double>")(?<target>[^"\r\n]+)"|'(?<target>[^'\r\n]+)'|(?<target>[^\s;#]+))?""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex LiteralScriptPath = new(
         @"^\.[\\/][\p{L}\p{N}_ ./\\-]+\.(ps1|psm1)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static bool IsSnapshotPath(string root, string path) => IsWithin(root, path)
-        && Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar).All(part => !ScopedRead.Sensitive(part))
-        && Path.GetExtension(path).ToLowerInvariant() is ".ps1" or ".psm1" or ".mjs" or ".cjs" or ".js" or ".py" or ".sh" or ".bat" or ".cmd";
+    private static bool IsSnapshotPath(string root, string path, bool textBrief=false) => IsWithin(root, path)
+        && Path.GetRelativePath(root, path).Split(new[]{'\\','/'},StringSplitOptions.RemoveEmptyEntries).All(part => !ScopedRead.Sensitive(part))
+        && (textBrief ? IsTextBrief(path) : IsScriptPath(path));
     private static bool IsWithin(string root,string path)
     {
         var relative=Path.GetRelativePath(root,path);
-        return !Path.IsPathRooted(relative)&&relative!=".."&&!relative.StartsWith(".."+Path.DirectorySeparatorChar,StringComparison.Ordinal);
+        return !Path.IsPathRooted(relative)&&relative!="."&&relative!=".."&&!relative.StartsWith(".."+Path.DirectorySeparatorChar,StringComparison.Ordinal);
     }
     public static JsonObject FileState(string path,bool includeText=false,int maxTextBytes=16384)
     {

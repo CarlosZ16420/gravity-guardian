@@ -46,7 +46,7 @@ public readonly record struct LocalDateRange(DateOnly Start, DateOnly End)
 
 public static partial class UsageStats
 {
-    private const int CacheVersion = 2;
+    private const int CacheVersion = 3;
     [GeneratedRegex(@"^(\d{4}-\d{2}-\d{2})\.", RegexOptions.CultureInvariant)]
     private static partial Regex UtcPrefixRegex();
 
@@ -85,7 +85,7 @@ public static partial class UsageStats
     }
 
     private sealed record CachedCompleted(DateTimeOffset At, string RequestId, string Status, string Decision, string ReasonCode, bool HasAssessment);
-    private sealed record CachedInvalidated(string RequestId, string? Decision, string? ReasonCode);
+    private sealed record CachedInvalidated(string RequestId, string Status, string? Decision, string? ReasonCode);
     private sealed record CachedUsage(
         DateTimeOffset At,
         string RequestId,
@@ -155,7 +155,7 @@ public static partial class UsageStats
         bool cacheDirty = false;
 
         var completed = new List<CompletedItem>();
-        var invalidations = new Dictionary<string, (string? Decision, string? ReasonCode)>(StringComparer.Ordinal);
+        var invalidations = new Dictionary<string, (string Status, string? Decision, string? ReasonCode)>(StringComparer.Ordinal);
         var usages = new List<UsageItem>();
         int invalidLines = 0;
 
@@ -193,7 +193,7 @@ public static partial class UsageStats
             foreach (var c in summary.Completed)
                 completed.Add(new CompletedItem(c.At, c.RequestId, c.Status, c.Decision, c.ReasonCode, c.HasAssessment));
             foreach (var inv in summary.Invalidated)
-                invalidations[inv.RequestId] = (inv.Decision, inv.ReasonCode);
+                invalidations[inv.RequestId] = (inv.Status, inv.Decision, inv.ReasonCode);
             foreach (var u in summary.Usage)
                 usages.Add(new UsageItem(u.At, u.RequestId, u.Backend, u.AttemptCount, u.InferenceDispatchCount, u.Source, u.Status, u.InputTokens, u.CachedInputTokens, u.OutputTokens, u.ReasoningOutputTokens, u.TotalTokens, u.HasModelEvidence));
         }
@@ -238,7 +238,7 @@ public static partial class UsageStats
             var reasonCode = item.ReasonCode;
             if (!string.IsNullOrEmpty(item.RequestId) && invalidations.TryGetValue(item.RequestId, out var inv))
             {
-                status = "review_failed";
+                status = inv.Status;
                 decision = inv.Decision ?? decision;
                 reasonCode = inv.ReasonCode ?? reasonCode;
             }
@@ -341,11 +341,12 @@ public static partial class UsageStats
                 var node = JsonNode.Parse(line);
                 if (node is not JsonObject obj) { summary.InvalidLines++; continue; }
                 var evt = Json.Text(obj, "event");
-                if (evt == "review_invalidated")
+                if (evt is "review_invalidated" or "review_unattended_override")
                 {
                     var reqId = Json.Text(obj, "requestId");
                     if (!string.IsNullOrEmpty(reqId))
-                        summary.Invalidated.Add(new CachedInvalidated(reqId, Json.Text(obj, "decision"), Json.Text(obj, "reasonCode")));
+                        summary.Invalidated.Add(new CachedInvalidated(reqId, evt == "review_invalidated" ? "review_failed" : Json.Text(obj, "status") ?? "review_failed",
+                            Json.Text(obj, "decision"), Json.Text(obj, "reasonCode")));
                     continue;
                 }
                 if (evt is not ("review_completed" or "review_usage")) continue;

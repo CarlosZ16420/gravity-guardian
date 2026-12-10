@@ -277,7 +277,7 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
             }
         } elseif ($previous) { Stop-PortableService $Layout; Clear-DelegatedProtectedGrants -ConfigRoot $configRoot -DataDirectory $Layout.data }
         if (!(Test-Path -LiteralPath $Layout.config)) {
-            $settings = @{ schemaVersion=2; enableNativeState=$true; enableNativeRouting=$true; enableDetailedLogs=$false; enableNativeAskHandoff=$false; escalateAuthorizedDenials=$true; delegateProtectedPaths=$true; enableDestructiveCommandFuse=$true }
+            $settings = @{ schemaVersion=2; enableNativeState=$true; enableNativeRouting=$true; enableDetailedLogs=$false; enableNativeAskHandoff=$false; escalateAuthorizedDenials=$true; delegateProtectedPaths=$true; enableDestructiveCommandFuse=$true; unattendedMode=$false }
             if ($legacy) { foreach ($key in $legacy.Keys) { $settings[$key]=$legacy[$key] } }
             foreach ($key in @('dataDirectory','policyDirectory','guardianPath','guardianPrefixArguments','codexHome','antigravityConfigDirectory','transcriptRoots','nativeStateLogPath','pipeName')) { $settings.Remove($key) }
             $settings.schemaVersion=2

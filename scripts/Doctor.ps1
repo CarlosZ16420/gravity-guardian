@@ -18,6 +18,7 @@ if ($taskPortable) {
 $taskNative=Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskManifest.configRoot 'config.json') -Raw|ConvertFrom-JsonHashtable
 $taskExpected=Get-CodexNativeSettings
 Write-Host ('Native permission preset: '+$taskNative.userSettings.permissionPreset)
+$taskHasAutoPreset=$taskNative.userSettings.permissionPreset -eq 'AGENT_PERMISSION_PRESET_AUTO'
 foreach($taskKey in $taskExpected.Keys){
     if($taskNative.userSettings[$taskKey] -cne $taskExpected[$taskKey]){Write-Warning ('Native review conflict: '+$taskKey+' should be '+$taskExpected[$taskKey]+' for Codex review mode. Reinstall with -ReviewMode Codex.')}
 }
@@ -26,12 +27,14 @@ if(Test-Path -LiteralPath $taskProjects){
     Get-ChildItem -LiteralPath $taskProjects -Filter '*.json' -File|ForEach-Object{
         try{$taskProject=Get-Content -Encoding UTF8 -LiteralPath $_.FullName -Raw|ConvertFrom-Json}
         catch{Write-Warning ('Cannot read project settings: '+$_.Name);return}
-        if($taskProject.settings.permissionPreset -eq 'AGENT_PERMISSION_PRESET_AUTO'){Write-Warning ('Project still enables native Auto review: '+$_.Name)}
+        if($taskProject.settings.permissionPreset -eq 'AGENT_PERMISSION_PRESET_AUTO'){$taskHasAutoPreset=$true;Write-Warning ('Project still enables native Auto review: '+$_.Name)}
     }
 }
+if($taskHasAutoPreset){Write-Warning 'Antigravity Auto mode is configured; duplicate checks alongside Gravity Guardian can increase review load. Switch to Default in Antigravity Settings.'}
 Write-Host ('Reviewer: '+$taskConfig.model+' / '+$taskConfig.effort)
 Write-Host ('Reviewer backend: NativeGuardian; native state binding: '+$taskConfig.enableNativeState)
 Write-Host ('Native ask after eligible technical failure: '+$taskConfig.enableNativeAskHandoff)
+Write-Host ('Unattended mode: '+([bool]$taskConfig.unattendedMode).ToString().ToLowerInvariant())
 $taskGuardian = if ($taskConfig.guardianPath) { $taskConfig.guardianPath } else { Join-Path $taskPlugin 'native/ag-guardian-host.exe' }
 $taskGuardianManifest=Get-Content -Encoding UTF8 -LiteralPath (Join-Path (Split-Path $taskGuardian) 'SOURCE.json') -Raw|ConvertFrom-Json
 if((Get-FileHash -LiteralPath $taskGuardian -Algorithm SHA256).Hash.ToLowerInvariant() -ne $taskGuardianManifest.binarySha256){throw 'Native Guardian binary integrity mismatch'}

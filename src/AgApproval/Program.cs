@@ -135,6 +135,45 @@ public static class Program
                 Console.WriteLine(Json.Encode(new { ok = true, persisted = true, serviceRunning, liveUpdated, liveError, enableDestructiveCommandFuse = s.EnableDestructiveCommandFuse }));
                 return 0;
             }
+            if (command == "set-unattended-mode")
+            {
+                config = Path.GetFullPath(config);
+                await using var configLock = await LockReviewerConfigAsync(config);
+                var enabledRaw = Option(args, "--enabled") ?? throw new InvalidDataException("Missing --enabled <true|false>");
+                bool enabled = enabledRaw.ToLowerInvariant() switch
+                {
+                    "true" or "1" or "yes" => true,
+                    "false" or "0" or "no" => false,
+                    _ => throw new InvalidDataException("Invalid --enabled value")
+                };
+                var doc = JsonNode.Parse(File.ReadAllText(config))?.AsObject() ?? throw new InvalidDataException("Invalid configuration");
+                doc["unattendedMode"] = enabled;
+                var tmp = config + ".unattended.tmp";
+                try
+                {
+                    File.WriteAllText(tmp, doc.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+                    File.Move(tmp, config, overwrite: true);
+                }
+                finally { File.Delete(tmp); }
+                var s = Settings.Load(config);
+                bool serviceRunning = IsHostRunning(s);
+                bool liveUpdated = false;
+                string? liveError = null;
+                try
+                {
+                    var reply = await RequestAsync(s, new { operation = "set_unattended_mode", enabled }, TimeSpan.FromSeconds(2));
+                    serviceRunning = true;
+                    liveUpdated = JsonNode.Parse(reply)?["ok"] is JsonValue ok && ok.TryGetValue<bool>(out var accepted) && accepted;
+                    if (!liveUpdated) liveError = "Service did not acknowledge the setting";
+                }
+                catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or JsonException)
+                {
+                    serviceRunning |= IsHostRunning(s);
+                    if (serviceRunning) liveError = e.GetType().Name;
+                }
+                Console.WriteLine(Json.Encode(new { ok = true, persisted = true, serviceRunning, liveUpdated, liveError, unattendedMode = s.UnattendedMode }));
+                return 0;
+            }
             if (command == "set-protected-delegation")
             {
                 await using var configLock=await LockReviewerConfigAsync(Path.GetFullPath(config));
@@ -260,11 +299,8 @@ public static class Program
                 var result = await RequestAsync(settings, new { operation = "review", payload, deadlineUnixMs=hookDeadline.ToUnixTimeMilliseconds() },ct.Token);
                 var response = System.Text.Json.JsonSerializer.Deserialize<GateResponse>(result, Json.Options) ?? throw new InvalidDataException("Invalid host response");
                 if (response.Decision is not ("deny" or "auto_approve" or "force_ask" or "allow" or "ask")) throw new InvalidDataException("Unknown host decision");
-                using var auditDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct.Token);auditDeadline.CancelAfter(250);
-                await Audit.TryAppendAsync(settings,new{at=DateTimeOffset.UtcNow,@event="hook_decision",requestId=response.RequestId,
-                    conversationId=Json.Text(payload,"conversationId"),stepIdx=payload["stepIdx"],toolIdentity=ToolIdentity(payload),hookDecision=response.Decision,reasonCode=response.ReasonCode},auditDeadline.Token);
-                ct.Token.ThrowIfCancellationRequested();
-                Console.WriteLine(Json.Encode(response.HookOutput)); return 0;
+                await FinalizeClientResponseAsync(settings, config, payload, response, ct.Token);
+                return 0;
             }
             if (command == "session")
             {
@@ -286,7 +322,7 @@ public static class Program
                 await Audit.AppendAsync(settings, completedEvent, ct.Token);
                 Console.WriteLine("{}"); return 0;
             }
-            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-model --model <id> --effort <level>|add-model --id <id> [--name <name>]|remove-model --id <id>|set-logging|set-protected-delegation|set-destructive-fuse|compact-logs|takeover> --config <absolute-file>");
+            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-model --model <id> --effort <level>|add-model --id <id> [--name <name>]|remove-model --id <id>|set-logging|set-protected-delegation|set-destructive-fuse|set-unattended-mode|compact-logs|takeover> --config <absolute-file>");
             return 2;
         }
         catch (Exception e)
@@ -314,6 +350,55 @@ public static class Program
             if (command is "session" or "post" or "chat") { Console.WriteLine("{}"); Console.Error.WriteLine(e.GetType().Name); return 0; }
             Console.Error.WriteLine(e.GetType().Name + ": " + e.Message); return 1;
         }
+    }
+
+    internal static bool IsUnattendedEnabledOnDisk(Settings settings, string configPath)
+    {
+        try
+        {
+            using var file = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var doc = JsonNode.Parse(file) as JsonObject;
+            if (doc == null) return settings.UnattendedMode;
+            if (!doc.ContainsKey("unattendedMode")) return false;
+            return doc["unattendedMode"] is JsonValue value && value.TryGetValue<bool>(out var enabled)
+                ? enabled : settings.UnattendedMode;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        { return settings.UnattendedMode; }
+    }
+
+    internal static async Task<GateResponse> FinalizeClientResponseAsync(Settings settings, string configPath, JsonNode payload,
+        GateResponse response, CancellationToken ct, Func<Task>? afterIpcBeforeEmit = null)
+    {
+        async Task RecordHookDecisionAsync()
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(250);
+            await Audit.TryAppendAsync(settings, new { at = DateTimeOffset.UtcNow, @event = "hook_decision", requestId = response.RequestId,
+                conversationId = Json.Text(payload, "conversationId"), stepIdx = payload["stepIdx"]?.DeepClone(), toolIdentity = ToolIdentity(payload),
+                hookDecision = response.Decision, reasonCode = response.ReasonCode }, deadline.Token);
+        }
+        var current = ReviewGate.ApplyUnattendedMode(IsUnattendedEnabledOnDisk(settings, configPath), response);
+        if (!ReferenceEquals(current, response))
+        {
+            response = current;
+            await ReviewGate.AuditUnattendedOverrideAsync(settings, response);
+        }
+        await RecordHookDecisionAsync();
+        if (afterIpcBeforeEmit != null) await afterIpcBeforeEmit();
+        // The CLI persists this flag before acknowledging enable. Re-read after
+        // the client audit wait, with no further await before stdout unless we
+        // have already converted the response to a stable denial.
+        current = ReviewGate.ApplyUnattendedMode(IsUnattendedEnabledOnDisk(settings, configPath), response);
+        if (!ReferenceEquals(current, response))
+        {
+            response = current;
+            await ReviewGate.AuditUnattendedOverrideAsync(settings, response);
+            await RecordHookDecisionAsync();
+        }
+        ct.ThrowIfCancellationRequested();
+        Console.WriteLine(Json.Encode(response.HookOutput));
+        return response;
     }
 
     // The host owns this exclusive lock throughout its lifetime, even when IPC is unavailable.
@@ -473,11 +558,15 @@ public static class Program
                     "set_model" => SetReviewerLive(settings,configPath),
                     "set_protected_delegation" => SetProtectedDelegationLive(settings, message, configPath),
                     "set_destructive_fuse" => SetDestructiveFuseLive(settings, message),
+                    "set_unattended_mode" => await SetUnattendedModeLiveAsync(settings, message),
                     "stats" => UsageStats.Compute(settings.DataDirectory, ResolvePricingPathFromMessage(Json.Text(message, "pricingPath"))),
                     "review" => await gate.ReviewAsync(message?["payload"] ?? throw new InvalidDataException("Missing payload"), deadline.Token),
                     _ => throw new InvalidDataException("Unknown IPC operation")
                 };
-                await writer.WriteLineAsync(EncodeIpcFrame(result, settings.MaxInputBytes).AsMemory(), deadline.Token);
+                if (result is GateResponse response)
+                    await PublishReviewAsync(settings, response, final => writer.WriteLineAsync(EncodeIpcFrame(final, settings.MaxInputBytes).AsMemory(), deadline.Token));
+                else
+                    await writer.WriteLineAsync(EncodeIpcFrame(result, settings.MaxInputBytes).AsMemory(), deadline.Token);
                 if (Json.Text(message, "operation") == "stop") stop.Cancel();
             }
             catch (Exception e) when (e is IOException or InvalidDataException or OperationCanceledException or System.Text.Json.JsonException)
@@ -550,6 +639,39 @@ public static class Program
         settings.EnableDestructiveCommandFuse = enabled;
         return new { ok = true, enableDestructiveCommandFuse = settings.EnableDestructiveCommandFuse };
     }
+    internal static async Task PublishReviewAsync(Settings settings, GateResponse response, Func<GateResponse, Task> write)
+    {
+        GateResponse final;
+        Task publication;
+        lock (settings.PublicationLock)
+        {
+            final = ReviewGate.ApplyUnattendedMode(settings.UnattendedMode, response);
+            settings.PendingReviewPublications.RemoveAll(t => t.IsCompleted);
+            // Encode and start the write atomically with the final mode check.
+            // A setting acknowledgement drains any older writes outside the lock.
+            publication = write(final);
+            settings.PendingReviewPublications.Add(publication);
+        }
+        if (!ReferenceEquals(final, response)) await ReviewGate.AuditUnattendedOverrideAsync(settings, final);
+        await publication;
+    }
+
+    internal static async Task<object> SetUnattendedModeLiveAsync(Settings settings, JsonNode? message)
+    {
+        if (message?["enabled"] is not JsonValue val || !val.TryGetValue<bool>(out var enabled))
+            throw new InvalidDataException("Missing enabled flag");
+        Task[] publications;
+        lock (settings.PublicationLock)
+        {
+            settings.UnattendedMode = enabled;
+            publications = settings.PendingReviewPublications.ToArray();
+        }
+        // No stale handoff write can complete after this acknowledgement. New
+        // publications already see the updated mode. Never hold a lock over await.
+        try { await Task.WhenAll(publications); }
+        catch (Exception e) when (e is IOException or OperationCanceledException) { }
+        return new { ok = true, unattendedMode = enabled };
+    }
     private static object SetProtectedDelegationLive(Settings settings, JsonNode? message, string? configPath)
     {
         if (message?["enabled"] is not JsonValue val || !val.TryGetValue<bool>(out var enabled))
@@ -611,6 +733,7 @@ public static class Program
         reviewerBackend="NativeGuardian",nativeState=settings.EnableNativeState,escalateAuthorizedDenials=settings.EscalateAuthorizedDenials,
         delegateProtectedPaths=settings.DelegateProtectedPaths,
         enableDestructiveCommandFuse=settings.EnableDestructiveCommandFuse,
+        unattendedMode=settings.UnattendedMode,
         activeProtectedGrants=ProtectedPathDelegation.ReadOwnedGrants(settings.DataDirectory).OrderBy(x=>x,StringComparer.Ordinal).ToArray(),
         guardianProtocol=GuardianFacts.Protocol,
         nativeBridgePolicyHash=Json.Hash(GuardianFacts.BridgePolicy),

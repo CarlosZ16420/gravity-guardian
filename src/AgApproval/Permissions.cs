@@ -87,6 +87,54 @@ public static class PermissionSnapshot
         }
         return result;
     }
+    private const int MaxProjectedAllowRules = 16;
+    private const int MaxProjectedAllowRuleChars = 512;
+    private const int MaxProjectedGuardRuleChars = 1024;
+
+    public static JsonObject? ProjectForAction(JsonNode? permissions, string tool, JsonObject args, string cwd)
+    {
+        if (permissions is not JsonObject source) return permissions?.DeepClone() as JsonObject;
+        var clone = source.DeepClone().AsObject();
+        ProjectGrants(clone["global_settings"]?["permissionGrants"], tool, args, cwd);
+        if (clone["matching_projects"] is JsonArray projects)
+        {
+            foreach (var project in projects)
+                ProjectGrants(project?["settings"]?["permissionGrants"], tool, args, cwd);
+        }
+        return clone;
+    }
+
+    private static void ProjectGrants(JsonNode? grantsNode, string tool, JsonObject args, string cwd)
+    {
+        if (grantsNode is not JsonObject grantsObj) return;
+        foreach (var kind in new[] { "deny", "ask" })
+        {
+            if (grantsObj[kind] is not JsonArray arr) continue;
+            for (int i = 0; i < arr.Count; i++)
+            {
+                if (arr[i] is JsonValue v && v.TryGetValue<string>(out var text) && text.Length > MaxProjectedGuardRuleChars)
+                    arr[i] = JsonValue.Create(text[..MaxProjectedGuardRuleChars] + "...[truncated]");
+            }
+        }
+        if (grantsObj["allow"] is JsonArray allowArr)
+        {
+            int total = allowArr.Count;
+            var kept = new JsonArray();
+            foreach (var item in allowArr)
+            {
+                if (item is not JsonValue v || !v.TryGetValue<string>(out var rule)) continue;
+                if (!NativeApproval.MatchesAction(rule, tool, args, cwd, ambiguousMatches: false)) continue;
+                var bounded = rule.Length > MaxProjectedAllowRuleChars ? rule[..MaxProjectedAllowRuleChars] + "...[truncated]" : rule;
+                kept.Add((JsonNode?)JsonValue.Create(bounded));
+                if (kept.Count >= MaxProjectedAllowRules) break;
+            }
+            grantsObj["allow"] = kept;
+            int omitted = total - kept.Count;
+            if (omitted > 0) grantsObj["omitted_unrelated_allow_count"] = omitted;
+            else grantsObj.Remove("omitted_unrelated_allow_count");
+        }
+    }
+
     private static string? FolderUri(JsonNode? value) => value is JsonValue scalar&&scalar.TryGetValue<string>(out var text)&&
         Uri.TryCreate(text,UriKind.Absolute,out var uri)&&uri.IsFile&&Path.IsPathFullyQualified(uri.LocalPath)?Path.GetFullPath(uri.LocalPath):null;
     private static bool SamePath(string a,string b) => string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)),StringComparison.OrdinalIgnoreCase);

@@ -16,10 +16,14 @@ foreach($taskFile in Get-ChildItem -LiteralPath $taskLogs -Filter $taskFilter | 
     }
 }
 $taskCompleted=@($taskRecords|Where-Object event -eq 'review_completed')
-# Preserve the original audit event, but count the final invalidation as the applied result.
-foreach($taskInvalidation in @($taskRecords|Where-Object event -eq 'review_invalidated')){
+# Fold final overrides in log order without adding another completed request.
+foreach($taskInvalidation in @($taskRecords|Where-Object {$_.event -in 'review_invalidated','review_unattended_override'})){
     foreach($taskEntry in @($taskCompleted|Where-Object requestId -eq $taskInvalidation.requestId)){
-        $taskEntry.status='review_failed';$taskEntry.decision=$taskInvalidation.decision;$taskEntry.reasonCode=$taskInvalidation.reasonCode
+        $taskEntry.status=if($taskInvalidation.event -eq 'review_invalidated'){'review_failed'}else{$taskInvalidation.status}
+        $taskEntry.decision=$taskInvalidation.decision;$taskEntry.reasonCode=$taskInvalidation.reasonCode
+        foreach($taskField in @('decisionSource','hookDecision')){
+            if($null -ne $taskInvalidation.$taskField){$taskEntry|Add-Member -NotePropertyName $taskField -NotePropertyValue $taskInvalidation.$taskField -Force}
+        }
     }
 }
 $taskDurations=@($taskCompleted|Where-Object {$null -ne $_.elapsedMs}|ForEach-Object {[double]$_.elapsedMs}|Sort-Object)
@@ -33,7 +37,10 @@ $taskCountableUsage=@($taskUsage|Where-Object {!$taskLegacySet.Contains($_)})
 $taskKnownDispatches=@($taskNativeUsage|ForEach-Object { if($null -ne $_.inferenceDispatchCount){[long]$_.inferenceDispatchCount}elseif($null -ne $_.inferenceRequests){[long]$_.inferenceRequests} })
 $taskKnownAttempts=@($taskNativeUsage|ForEach-Object { if($null -ne $_.attemptCount){[long]$_.attemptCount} })
 $taskKnownHttp=@($taskNativeUsage|ForEach-Object { if($null -ne $_.httpRequestCount){[long]$_.httpRequestCount} })
-$taskHookResults=@($taskRecords|Where-Object event -eq 'hook_decision')
+# A late client override can append a corrected hook decision for the same request.
+$taskHookResults=@($taskRecords|Where-Object event -eq 'hook_decision'|Group-Object requestId|ForEach-Object{
+    if($_.Name){$_.Group[-1]}else{$_.Group}
+})
 $taskPosts=@($taskRecords|Where-Object event -eq 'tool_completed')
 $taskHookBindings=@{}
 foreach($taskEvent in $taskHookResults){
@@ -77,6 +84,7 @@ $taskModelActivity=@{
     denied=@($taskModelCompleted|Where-Object status -eq 'denied').Count
     humanHandoffs=@($taskModelCompleted|Where-Object {$_.decision -in 'force_ask','ask'}).Count
     authorizedDenialEscalations=@($taskModelCompleted|Where-Object reasonCode -eq 'policy_denied_user_authorized').Count
+    unattendedDenials=@($taskModelCompleted|Where-Object reasonCode -eq 'unattended_human_handoff_denied').Count
     completedWithoutModelEvidence=@($taskCompleted|Where-Object{!$_.requestId -or !$taskModelIdSet.Contains([string]$_.requestId)}).Count
     nativeDelegations=@($taskCompleted|Where-Object status -eq 'delegated').Count
     timeoutHandoffs=@($taskCompleted|Where-Object reasonCode -eq 'review_timeout').Count
@@ -121,6 +129,7 @@ $taskReport=@{
     reviewFailed=@($taskCompleted|Where-Object status -eq 'review_failed').Count
     humanHandoffs=@($taskCompleted|Where-Object {$_.decision -in 'force_ask','ask'}).Count
     authorizedDenialEscalations=@($taskCompleted|Where-Object reasonCode -eq 'policy_denied_user_authorized').Count
+    unattendedDenials=@($taskCompleted|Where-Object reasonCode -eq 'unattended_human_handoff_denied').Count
     nativeAskHandoffs=@($taskCompleted|Where-Object decision -eq 'ask').Count
     hostProtectedRedirects=@($taskCompleted|Where-Object reasonCode -eq 'host_protected_redirect').Count
     duplicateDeniedRequests=@($taskCompleted|Where-Object reasonCode -eq 'duplicate_policy_denial').Count

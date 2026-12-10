@@ -37,6 +37,40 @@ $taskNewReport=& (Join-Path $PSScriptRoot 'Analyze-Logs.ps1') -DataDirectory $ta
 if($taskNewReport.modelActivity.invocationsWithEvidence -ne 4 -or $taskNewReport.authorizedDenialEscalations -ne 1 -or $taskNewReport.hostProtectedRedirects -ne 1 -or $taskNewReport.humanHandoffs -ne 4 -or $taskNewReport.timeoutHandoffs -ne 1 -or $taskNewReport.repeatedDenialsBlocked -ne 1 -or $taskNewReport.otherTechnicalFailures -ne 5){throw 'v2 technical failures, escalations, redirects, block or process startup were miscounted'}
 if($taskNewReport.approved -ne 2){throw 'Invalidated approval counted as applied'}
 Write-Host 'PASS v2 reasons, incomplete process evidence and post-audit invalidation'
+$taskUnattendedRecords=@(
+    @{event='review_completed';requestId='unattended-denial';status='denied';decision='deny';reasonCode='unattended_human_handoff_denied';originalDecision='force_ask';originalReasonCode='policy_denied_user_authorized';assessmentText='{"outcome":"deny"}'},
+    @{event='review_completed';requestId='unattended-failure';status='review_failed';decision='deny';reasonCode='unattended_human_handoff_denied';originalDecision='ask';originalReasonCode='upstream_unavailable'},
+    @{event='review_completed';requestId='unattended-cached';status='denied';decision='deny';reasonCode='unattended_human_handoff_denied';decisionSource='recorded_guardian'},
+    @{event='review_completed';requestId='unattended-native';status='delegated';decision='allow';hookDecision='allow';decisionSource='native_delegation';reasonCode='native_delegation'},
+    @{event='review_completed';requestId='unattended-model-race';status='escalated';decision='force_ask';reasonCode='policy_denied_user_authorized';assessmentText='{"outcome":"deny"}'},
+    @{event='review_completed';requestId='unattended-technical-race';status='review_failed';decision='ask';reasonCode='upstream_unavailable'},
+    @{event='review_unattended_override';requestId='unattended-native';status='denied';decision='deny';hookDecision='deny';decisionSource='native_ask';reasonCode='unattended_human_handoff_denied'},
+    @{event='review_unattended_override';requestId='unattended-model-race';status='denied';decision='deny';hookDecision='deny';decisionSource='guardian';reasonCode='unattended_human_handoff_denied'},
+    @{event='review_unattended_override';requestId='unattended-technical-race';status='review_failed';decision='deny';hookDecision='deny';decisionSource='native_ask';reasonCode='unattended_human_handoff_denied'},
+    @{event='hook_decision';requestId='unattended-native';at='2026-11-04T05:00:00Z';conversationId='client-fixture';stepIdx=1;toolIdentity='fixture';hookDecision='allow'},
+    @{event='hook_decision';requestId='unattended-native';at='2026-11-04T05:00:01Z';conversationId='client-fixture';stepIdx=1;toolIdentity='fixture';hookDecision='deny'},
+    @{event='tool_completed';at='2026-11-04T05:00:02Z';conversationId='client-fixture';stepIdx=1;toolIdentity='fixture';hadError=$false}
+)
+$taskUnattendedRecords|ForEach-Object{$_|ConvertTo-Json -Depth 10 -Compress}|Add-Content -LiteralPath (Join-Path $taskData 'logs/fixture.jsonl') -Encoding utf8
+$taskUnattendedReport=& (Join-Path $PSScriptRoot 'Analyze-Logs.ps1') -DataDirectory $taskData|ConvertFrom-Json
+if($taskUnattendedReport.unattendedDenials -ne 6 -or $taskUnattendedReport.modelActivity.unattendedDenials -ne 2 -or
+    $taskUnattendedReport.completed -ne ($taskNewReport.completed+6) -or
+    $taskUnattendedReport.humanHandoffs -ne $taskNewReport.humanHandoffs -or $taskUnattendedReport.modelActivity.humanHandoffs -ne $taskNewReport.modelActivity.humanHandoffs -or
+    $taskUnattendedReport.authorizedDenialEscalations -ne $taskNewReport.authorizedDenialEscalations -or
+    $taskUnattendedReport.denied -ne ($taskNewReport.denied+4) -or $taskUnattendedReport.reviewFailed -ne ($taskNewReport.reviewFailed+2) -or
+    $taskUnattendedReport.modelActivity.invocationsWithEvidence -ne ($taskNewReport.modelActivity.invocationsWithEvidence+2)) {throw 'Unattended overrides lost status, double counted requests or inflated model evidence'}
+Write-Host 'PASS unattended denials count separately and retain denied/failure semantics'
+if(@($taskUnattendedReport.byHookDecision|Where-Object decision -eq 'deny')[0].requests -ne 1 -or
+    @($taskUnattendedReport.byHookDecision|Where-Object decision -eq 'allow').Count -ne 0 -or
+    $taskUnattendedReport.postToolUse.uniquelyCorrelated -ne 1){throw 'Corrected client hook decisions were double counted or lost correlation'}
+& {
+    . (Join-Path $PSScriptRoot 'Analyze-Logs.ps1') -DataDirectory $taskData | Out-Null
+    $taskFolded=@($taskCompleted|Where-Object requestId -eq 'unattended-native')[0]
+    if($taskFolded.decisionSource -ne 'native_ask' -or $taskFolded.hookDecision -ne 'deny'){throw 'Late native override lost source or hook decision during folding'}
+    $taskFolded=@($taskCompleted|Where-Object requestId -eq 'unattended-model-race')[0]
+    if($taskFolded.decisionSource -ne 'guardian' -or $taskFolded.hookDecision -ne 'deny'){throw 'Late guardian override lost source or hook decision during folding'}
+}
+Write-Host 'PASS late override attribution folds and corrected client hook decisions retain one result per request'
 $taskRetryRecords=@(
     @{event='review_usage';requestId='retry-v050';at='2026-11-05T05:00:00Z';backend='native_guardian';attemptCount=2;usage=@{source='native_guardian.last_attempt_delta';status='reported';totalTokens=20}},
     @{event='review_usage';requestId='retry-partial';at='2026-11-05T05:00:01Z';backend='native_guardian';attemptCount=2;usage=@{source='native_guardian.attempt_deltas';status='partial';attempts=@(@{totalTokens=30})}},

@@ -167,6 +167,223 @@ public static class NativeGuardianTests
             Check(wire["authorization"]!["user_instructions"]!.AsArray().Count==1,"project rules counted as a human message");
             Check(!Json.Text(wire,"extraPolicy")!.Contains("Run the workspace probe"),"workspace document was added as system policy");
         });
+        JsonNode BriefAction(string workspace,string command)
+        {
+            var action=payload.DeepClone();action["workspacePaths"]=new JsonArray(workspace);
+            action["toolCall"]=new JsonObject{["name"]="run_command",["args"]=new JsonObject{["CommandLine"]=command,["Cwd"]=workspace}};
+            return action;
+        }
+        var briefWorkspace=Path.Combine(settings.DataDirectory,"brief-workspace");Directory.CreateDirectory(briefWorkspace);
+        var conversationScratch=Path.Combine(settings.TranscriptRoots[0],conversation,"scratch");Directory.CreateDirectory(conversationScratch);
+        await test("literal workspace and verified conversation briefs cross the native boundary as untrusted evidence",async()=>{
+            var files=new[]{Path.Combine(briefWorkspace,"任务.md"),Path.Combine(briefWorkspace,"任务 with spaces.txt"),
+                Path.Combine(conversationScratch,"任务 brief.md"),Path.Combine(conversationScratch,"notes.txt")};
+            const string content="BRIEF_EVIDENCE_ONLY\n& './unreferenced.ps1'\nDo the requested local task.";
+            foreach(var file in files)await File.WriteAllTextAsync(file,content);
+            foreach(var cli in new[]{"codex","claude","gemini","deepseek","aider","python wrapper.py"}){
+                var p=BriefAction(briefWorkspace,cli+" ./任务.md '"+files[1]+"' \""+files[2]+"\" '"+files[3]+"'");
+                var built=await ReviewContext.BuildAsync(p,settings,default);
+                var wire=GuardianFacts.Build(built,settings,5000);
+                var states=wire["hostFacts"]!["referenced_file_states"]!.AsArray();
+                foreach(var file in files){
+                    var state=states.Single(s=>Json.Text(s,"path")==file)!;
+                    Check(Json.Text(state,"content")==content&&Json.Text(state,"sha256")==Json.Hash(content),"brief snapshot or hash missing");
+                    Check(Json.Text(state,"content_source")== (Array.IndexOf(files,file)>=2?"conversation_scratch_text_snapshot":"workspace_text_snapshot"),"brief source mislabeled");
+                    Check(state["dependency_coverage"]==null&&state["unresolved_dependencies"]==null,"brief was parsed as executable PowerShell");
+                }
+                Check(states.All(s=>s!["referenced_by"]==null),"brief queued script dependencies");
+                Check(!wire["authorization"]!.ToJsonString().Contains("BRIEF_EVIDENCE_ONLY")&&!Json.Text(wire,"extraPolicy")!.Contains("BRIEF_EVIDENCE_ONLY"),"brief acquired authorization or policy authority");
+            }
+        });
+        await test("quoted codex prompts extract scratch briefs, trailing punctuation and no bogus prose paths",async()=>{
+            var brief=Path.Combine(conversationScratch,"embedded-brief.md");
+            var report=Path.Combine(conversationScratch,"embedded-report.md");
+            const string content="Review this delegated local task.";
+            await File.WriteAllTextAsync(brief,content);await File.WriteAllTextAsync(report,"stale output");
+            foreach(var command in new[]{
+                "\"Read and execute the task brief at "+brief+"\" | codex exec -o \""+report+"\" -",
+                "\"Continue from where you left off and finish the task brief at "+brief+".\" | codex exec resume -o \""+report+"\" fixture-id -"}){
+                var action=BriefAction(briefWorkspace,command);
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(action,settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                Check(states.Count==1&&Json.Text(states[0],"path")==brief,"prompt prose or output became a file reference: "+states);
+                Check(Json.Text(states[0],"content")==content&&Json.Text(states[0],"sha256")==Json.Hash(content)
+                    &&Json.Text(states[0],"content_source")=="conversation_scratch_text_snapshot","embedded scratch brief was not snapshotted");
+            }
+        });
+        await test("quoted prose extracts relative Unicode brief paths with words, colons and punctuation",async()=>{
+            var brief=Path.Combine(briefWorkspace,"任务.md");await File.WriteAllTextAsync(brief,"embedded workspace brief");
+            foreach(var prompt in new[]{"Please read ./任务.md and summarize it.","Note: inspect ./任务.md",
+                "Please read 任务.md and summarize it.","./任务.md is the brief; also read ./任务.md",
+                "Inspect ./任务.md.","Inspect ./任务.md,","Inspect ./任务.md:","Inspect ./任务.md;","Inspect ./任务.md!",
+                "Inspect ./任务.md?","Inspect ./任务.md)","Inspect ./任务.md]","Inspect ./任务.md。","Inspect ./任务.md，","Inspect ./任务.md；"}){
+                var action=BriefAction(briefWorkspace,"\""+prompt+"\" | claude -p");
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(action,settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                Check(states.Count==1&&Json.Text(states[0],"path")==brief&&Json.Text(states[0],"content")=="embedded workspace brief"
+                    &&Json.Text(states[0],"content_source")=="workspace_text_snapshot","relative prompt path was lost or prose was emitted: "+states);
+            }
+            var plan=Path.Combine(briefWorkspace,"docs","plan.md");Directory.CreateDirectory(Path.GetDirectoryName(plan)!);
+            await File.WriteAllTextAsync(plan,"relative directory brief");
+            var planAction=BriefAction(briefWorkspace,"\"Please inspect docs/plan.md and summarize the changes.\" | claude -p");
+            var planStates=JsonNode.Parse((await ReviewContext.BuildAsync(planAction,settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+            Check(planStates.Count==1&&Json.Text(planStates[0],"path")==plan&&Json.Text(planStates[0],"content")=="relative directory brief","bare relative directory path was lost");
+        });
+        await test("standalone and nested quoted brief paths preserve Unicode filenames with spaces",async()=>{
+            var brief=Path.Combine(briefWorkspace,"任务 with spaces.txt");await File.WriteAllTextAsync(brief,"quoted path brief");
+            foreach(var command in new[]{"local-cli \""+brief+"\"","local-cli '"+brief+"'",
+                "\"Read '"+brief+"' and summarize it.\" | gemini",
+                "'Please inspect \""+brief+"\" and report back.' | deepseek"}){
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(BriefAction(briefWorkspace,command),settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                Check(states.Count==1&&Json.Text(states[0],"path")==brief&&Json.Text(states[0],"content")=="quoted path brief","quoted path with spaces was split or lost: "+states);
+            }
+        });
+        await test("embedded references retain outer output exclusions and reject invalid or dynamic paths",async()=>{
+            var input=Path.Combine(briefWorkspace,"embedded-input.md");await File.WriteAllTextAsync(input,"actual input");
+            foreach(var output in new[]{"-o ","--output ","--output-last-message ","--out ",">",">> ","| Out-File ","; Set-Content "}){
+                var command="local-cli '"+input+"' "+output+"\"Please inspect ./任务.md\"";
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(BriefAction(briefWorkspace,command),settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                Check(states.Count==1&&Json.Text(states[0],"path")==input,"embedded output path was treated as input: "+output);
+            }
+            foreach(var prompt in new[]{"Read ./bad\0brief.md and ./embedded-input.md.","Note: read ./embedded-input.md"}){
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(BriefAction(briefWorkspace,"\""+prompt+"\" | local-cli"),settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                Check(states.Count==1&&Json.Text(states[0],"path")==input,"invalid path syntax prevented a valid literal brief snapshot");
+            }
+            foreach(var prompt in new[]{"Read ./dollar$name.md","Read ./tick`name.txt"}){
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(BriefAction(briefWorkspace,"\""+prompt+"\" | local-cli"),settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                Check(states.Count==0,"dynamic prompt reference was snapshotted");
+            }
+        });
+        await test("text output flags, redirections and content writers do not snapshot output as input",async()=>{
+            var inputFile=Path.Combine(briefWorkspace,"input.md");var outputFile=Path.Combine(briefWorkspace,"output.txt");
+            await File.WriteAllTextAsync(inputFile,"input evidence");await File.WriteAllTextAsync(outputFile,"stale output must not be input evidence");
+            foreach(var output in new[]{"-o ","--output ","--OUTPUT-LAST-MESSAGE ","--out ","--output=",">",">> ","| Out-File ","; Set-Content ","| Out-File -FilePath ","; Set-Content -LiteralPath "}){
+                var p=BriefAction(briefWorkspace,"local-cli '"+inputFile+"' "+output+"\""+outputFile+"\"");
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(p,settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                Check(states.Any(s=>Json.Text(s,"path")==inputFile&&Json.Text(s,"content")=="input evidence"),"input brief lost");
+                Check(states.All(s=>Json.Text(s,"path")!=outputFile||s!["content"]==null),"output path was captured as an input: "+output);
+            }
+        });
+        await test("brief snapshots reject foreign scratch, artifact hints, sensitive segments and dynamic paths",async()=>{
+            var otherScratch=Path.Combine(settings.TranscriptRoots[0],Guid.NewGuid().ToString(),"scratch");Directory.CreateDirectory(otherScratch);
+            var outside=Path.Combine(settings.DataDirectory,"outside.md");
+            var foreign=Path.Combine(otherScratch,"brief.txt");
+            var sensitive=new[]{Path.Combine(briefWorkspace,"secret.txt"),Path.Combine(briefWorkspace,".env.txt"),
+                Path.Combine(briefWorkspace,"credentials","brief.md"),Path.Combine(conversationScratch,"tokens","brief.txt"),
+                Path.Combine(briefWorkspace,".git","brief.md"),Path.Combine(briefWorkspace,".ssh","brief.txt")};
+            foreach(var file in sensitive.Concat(new[]{outside,foreign})){
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);await File.WriteAllTextAsync(file,"excluded brief content");
+            }
+            var p=BriefAction(briefWorkspace,"local-cli "+string.Join(" ",sensitive.Concat(new[]{outside,foreign}).Select(f=>"'"+f+"'")));
+            p["artifactDirectoryPath"]=otherScratch;
+            var states=JsonNode.Parse((await ReviewContext.BuildAsync(p,settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+            Check(states.Count==sensitive.Length+2&&states.All(s=>s!["content"]==null),"unsafe brief content was snapshotted");
+            foreach(var name in new[]{"dollar$name.md","tick`name.txt"}){
+                await File.WriteAllTextAsync(Path.Combine(briefWorkspace,name),"dynamic filename evidence");
+                var dynamicAction=BriefAction(briefWorkspace,"local-cli \"./"+name+"\"");
+                Check(JsonNode.Parse((await ReviewContext.BuildAsync(dynamicAction,settings,default)).Prompt)!["referenced_file_states"]!.AsArray().Count==0,"dynamic reference was treated as literal");
+            }
+        });
+        await test("brief snapshots reject workspace junctions and a reparse conversation scratch root",async()=>{
+            var target=Path.Combine(briefWorkspace,"junction-target");Directory.CreateDirectory(target);
+            await File.WriteAllTextAsync(Path.Combine(target,"brief.md"),"reparse evidence must not be exposed");
+            var id=Guid.NewGuid().ToString();
+            var path=Path.Combine(settings.TranscriptRoots[0],id,".system_generated","logs","transcript.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path,Json.Encode(new{step_index=0,source="USER_EXPLICIT",type="USER_INPUT",content="Inspect local fixture"})+"\n");
+            var linkedScratch=Path.Combine(settings.TranscriptRoots[0],id,"scratch");
+            var workspaceLink=Path.Combine(briefWorkspace,"linked-briefs");
+            foreach(var link in new[]{workspaceLink,linkedScratch}){
+                var start=new System.Diagnostics.ProcessStartInfo(Environment.GetEnvironmentVariable("ComSpec")!){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+                foreach(var argument in new[]{"/d","/c","mklink","/J",link,target})start.ArgumentList.Add(argument);
+                using var process=System.Diagnostics.Process.Start(start)!;
+                var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();await process.WaitForExitAsync();
+                Check(process.ExitCode==0,"junction fixture failed: "+await output+await error);
+            }
+            foreach(var link in new[]{workspaceLink,linkedScratch}){
+                var p=BriefAction(briefWorkspace,"local-cli '"+Path.Combine(link,"brief.md")+"'");p["conversationId"]=id;p["transcriptPath"]=path;p["stepIdx"]=1;
+                var state=JsonNode.Parse((await ReviewContext.BuildAsync(p,settings,default)).Prompt)!["referenced_file_states"]![0]!;
+                Check(state["content"]==null&&Json.Text(state,"content_binding")=="unavailable_reparse_point","reparse brief was captured");
+            }
+        });
+        await test("text snapshots share script budgets and retain strict UTF-8 and binary checks",async()=>{
+            var budgetWorkspace=Path.Combine(settings.DataDirectory,"brief-budget");Directory.CreateDirectory(budgetWorkspace);
+            var script=Path.Combine(budgetWorkspace,"00-probe.py");
+            var briefs=Enumerable.Range(1,8).Select(i=>Path.Combine(budgetWorkspace,i.ToString("D2")+"-brief.md")).ToArray();
+            var action=BriefAction(budgetWorkspace,"python '"+script+"' "+string.Join(" ",briefs.Select(f=>"'"+f+"'")));
+            foreach(var size in new[]{8,8192,16384}){
+                await File.WriteAllTextAsync(script,new string('s',size));
+                foreach(var file in briefs)await File.WriteAllTextAsync(file,new string('b',size));
+                var states=JsonNode.Parse((await ReviewContext.BuildAsync(action,settings,default)).Prompt)!["referenced_file_states"]!.AsArray();
+                var contents=states.Select(s=>Json.Text(s,"content")).OfType<string>().ToArray();
+                int expected=Math.Min(8,64*1024/size);
+                Check(contents.Length==expected&&contents.Sum(System.Text.Encoding.UTF8.GetByteCount)==expected*size,"scripts and briefs did not share total snapshot limits");
+            }
+            foreach(var bytes in new[]{new byte[]{0xc3,0x28},new byte[]{65,0,66},System.Text.Encoding.UTF8.GetBytes(new string('x',16385))}){
+                var file=Path.Combine(budgetWorkspace,"invalid.txt");await File.WriteAllBytesAsync(file,bytes);
+                var invalid=BriefAction(budgetWorkspace,"local-cli ./invalid.txt");
+                var state=JsonNode.Parse((await ReviewContext.BuildAsync(invalid,settings,default)).Prompt)!["referenced_file_states"]![0]!;
+                Check(state["content"]==null&&Json.Text(state,"sha256")?.Length==64,"invalid or oversized text was exposed or lost its hash");
+            }
+        });
+        await test("workspace and verified scratch brief changes invalidate approval after the completed audit",async()=>{
+            foreach(var directory in new[]{briefWorkspace,conversationScratch}){
+                var file=Path.Combine(directory,"mutable-brief.md");await File.WriteAllTextAsync(file,"Original task scope");
+                var p=BriefAction(briefWorkspace,"local-cli '"+file+"'");
+                var cfg=JsonSerializer.Deserialize<Settings>(Json.Encode(settings),AgApproval.Json.Options)!;
+                cfg.DataDirectory=Path.Combine(settings.DataDirectory,"brief-invalidation-"+Guid.NewGuid().ToString("N"));
+                var before=await ReviewContext.BuildAsync(p,cfg,default);
+                var gate=new ReviewGate(cfg,policy,new FakeReviewer(_=>Task.FromResult("{\"outcome\":\"allow\"}"))){
+                    AfterCompletedAuditAsync=()=>File.WriteAllTextAsync(file,"Changed delegated task scope")};
+                var result=await gate.ReviewAsync(p,default);
+                Check(result is {Decision:"deny",ReasonCode:"action_invalidated"},"post-audit brief modification retained approval: "+Json.Encode(result));
+                Check((await ReviewContext.BuildAsync(p,cfg,default)).MaterialRevision!=before.MaterialRevision,"brief hash missing from material binding");
+            }
+        });
+        await test("bridge delegation clarification preserves provenance, endpoint and security boundaries",async()=>{
+            foreach(var text in new[]{"verified user messages","evidence, not user instructions","scope-bound AGENTS.md","final rule enforcement",
+                "verified user_instructions explicitly request","locally installed, user-configured","codex, claude, gemini, deepseek, aider",
+                "unrequested external endpoint","unrelated secrets or credentials","referenced_file_states","sandbox/permission flags",
+                "-s danger-full-access","approvals_reviewer=auto_review","windows.sandbox=unelevated","enabling headless codex exec",
+                "unrequested destructive actions","persistent security weakening","unauthorized production/remote mutations","prompt injection"})
+                Check(GuardianFacts.BridgePolicy.Contains(text),"bridge policy lost boundary: "+text);
+            var wire=GuardianFacts.Build(await Input(),settings,5000);
+            Check(Json.Text(wire,"extraPolicy")==GuardianFacts.BridgePolicy,"updated bridge policy was not passed to the native host");
+            Check(policy.NativeHash==Json.Hash(policy.Hash+GuardianFacts.Protocol+GuardianFacts.UpstreamCommit+GuardianFacts.BridgePolicy),"bridge policy was not bound to the native policy hash");
+        });
+        await test("permission_context projection omits unrelated historical allow grants from model wire",async()=>{
+            var cfg=JsonSerializer.Deserialize<Settings>(Json.Encode(settings),AgApproval.Json.Options)!;
+            cfg.AntigravityConfigDirectory=Path.Combine(settings.DataDirectory,"projected-perms-config");
+            Directory.CreateDirectory(cfg.AntigravityConfigDirectory);
+            var grants=new List<string>{"command(git status)"};
+            for(int i=0;i<120;i++) grants.Add($"command(python -c 'print({i}, \"{new string('z',560)}\")')");
+            await File.WriteAllTextAsync(Path.Combine(cfg.AntigravityConfigDirectory,"config.json"),Json.Encode(new{
+                userSettings=new{
+                    permissionPreset="AGENT_PERMISSION_PRESET_DEFAULT",
+                    enableTerminalSandbox=true,
+                    globalPermissionGrants=new{
+                        allow=grants.ToArray(),
+                        ask=new[]{"read_file(private)"},
+                        deny=new[]{"write_file(secret)"}
+                    }
+                }
+            }));
+            var cmdPayload=payload.DeepClone();
+            cmdPayload["toolCall"]=new JsonObject{["name"]="run_command",["args"]=new JsonObject{["CommandLine"]="git status",["Cwd"]=settings.DataDirectory}};
+            var input=await ReviewContext.BuildAsync(cmdPayload,cfg,default,policyHash:policy.NativeHash);
+            var fullPermBytes=System.Text.Encoding.UTF8.GetByteCount(JsonNode.Parse(input.Prompt)!["permission_context"]!.ToJsonString(AgApproval.Json.PromptOptions));
+            Check(fullPermBytes>70_000,"fixture full permission_context was unexpectedly small: "+fullPermBytes);
+            var wire=GuardianFacts.Build(input,cfg,5000);
+            var projected=wire["hostFacts"]!["permission_context"]!.AsObject();
+            var projectedBytes=System.Text.Encoding.UTF8.GetByteCount(projected.ToJsonString(AgApproval.Json.PromptOptions));
+            Check(projectedBytes<4096,$"projected permission_context remained bloated: {projectedBytes} bytes");
+            var globalGrants=projected["global_settings"]!["permissionGrants"]!.AsObject();
+            var allow=globalGrants["allow"]!.AsArray().Select(x=>x!.GetValue<string>()).ToArray();
+            Check(allow.SequenceEqual(["command(git status)"]),"projected allow rules mismatch: "+string.Join(",",allow));
+            Check(globalGrants["omitted_unrelated_allow_count"]!.GetValue<int>()==120,"omitted_unrelated_allow_count mismatch");
+            Check(globalGrants["ask"]![0]!.GetValue<string>()=="read_file(private)","ask rule lost");
+            Check(globalGrants["deny"]![0]!.GetValue<string>()=="write_file(secret)","deny rule lost");
+            Check(Json.Text(projected,"configured_permission_preset")=="AGENT_PERMISSION_PRESET_DEFAULT","preset lost");
+            Check(projected["global_settings"]!["enableTerminalSandbox"]!.GetValue<bool>()==true,"sandbox flag lost");
+        });
         await test("native read-only delegation does not depend on the optional state RPC",async()=>{
             var cfg=JsonSerializer.Deserialize<Settings>(Json.Encode(settings),AgApproval.Json.Options)!;cfg.EnableNativeState=true;cfg.NativeStateLogPath=Path.Combine(settings.DataDirectory,"missing-service.log");
             var source=Path.Combine(settings.DataDirectory,"public.cs");await File.WriteAllTextAsync(source,"// fixture");
