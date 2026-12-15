@@ -295,20 +295,96 @@ int wmain(int argc, wchar_t** argv) {
     g_app.state.agFound = true;
     g_app.state.agVersion = L"2.34.0";
     g_app.cfg.antigravityPath = GetExecutablePath();
+    g_app.state.orcaFound = true;
+    g_app.state.orcaVersion = L"1.4.0";
+    g_app.cfg.orcaPath = GetExecutablePath();
     g_app.state.guardianAuthStatus = L"credentials_found";
     g_app.state.updateAvailable = false;
+    g_app.appsOpen = false;
     g_app.preferencesOpen = false;
     SyncControlsToUi();
+    check(!g_app.appsOpen &&
+          !(GetWindowLongPtrW(g_app.lblAgTitle, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.btnTakeoverAg, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.btnBrowseAg, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.lblOrcaTitle, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.btnTakeoverOrca, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.btnBrowseOrca, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.btnInstallRepair, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.btnUninstall, GWL_STYLE) & WS_VISIBLE),
+          "apps section starts collapsed by default and hides host controls");
     SetWindowTextW(g_app.lblAgPath, L"C:\\Users\\Public\\Antigravity\\Antigravity.exe");
+    SetWindowTextW(g_app.lblOrcaPath, L"C:\\Program Files\\Orca\\Orca.exe");
     check(SaveWindowPreview(hwnd, L"panel-compact.png"), "compact panel renders offscreen preview");
     GetClientRect(hwnd, &clientBounds);
     check(clientBounds.right == Scale(hwnd, kPanelWidth) && clientBounds.bottom == Scale(hwnd, kCompactHeight),
           "compact panel keeps the reference proportions at its smaller size");
-    LOGFONTW appFont{}, authFont{};
+
+    g_app.appsOpen = true;
+    SyncControlsToUi();
+    SetWindowTextW(g_app.lblAgPath, L"C:\\Users\\Public\\Antigravity\\Antigravity.exe");
+    SetWindowTextW(g_app.lblOrcaPath, L"C:\\Program Files\\Orca\\Orca.exe");
+    check(SaveWindowPreview(hwnd, L"panel-apps-expanded.png"), "expanded apps panel renders offscreen preview");
+    {
+        const auto agTitle = rect(g_app.lblAgTitle);
+        const auto agSwitch = rect(g_app.btnTakeoverAg);
+        const auto agPath = rect(g_app.lblAgPath);
+        const auto agBrowse = rect(g_app.btnBrowseAg);
+        const auto orcaTitle = rect(g_app.lblOrcaTitle);
+        const auto orcaSwitch = rect(g_app.btnTakeoverOrca);
+        const auto orcaPath = rect(g_app.lblOrcaPath);
+        const auto orcaBrowse = rect(g_app.btnBrowseOrca);
+        const int agPathMidY = (agPath.top + agPath.bottom) / 2;
+        const int agBrowseMidY = (agBrowse.top + agBrowse.bottom) / 2;
+        const int orcaPathMidY = (orcaPath.top + orcaPath.bottom) / 2;
+        const int orcaBrowseMidY = (orcaBrowse.top + orcaBrowse.bottom) / 2;
+        check(agTitle.right <= agSwitch.left && agSwitch.right == Scale(hwnd, kPanelWidth - kContentInset) &&
+              agSwitch.bottom <= agBrowse.top && agPath.right <= agBrowse.left && agBrowse.right == Scale(hwnd, kPanelWidth - kContentInset) &&
+              std::abs(agPathMidY - agBrowseMidY) <= Scale(hwnd, 2),
+              "Antigravity switch stays on title line and browse button aligns with path line");
+        check(agBrowse.bottom < orcaTitle.top &&
+              orcaTitle.right <= orcaSwitch.left && orcaSwitch.right == Scale(hwnd, kPanelWidth - kContentInset) &&
+              orcaSwitch.bottom <= orcaBrowse.top && orcaPath.right <= orcaBrowse.left && orcaBrowse.right == Scale(hwnd, kPanelWidth - kContentInset) &&
+              std::abs(orcaPathMidY - orcaBrowseMidY) <= Scale(hwnd, 2),
+              "Orca switch stays on title line and browse button aligns with path line");
+
+        // Compatibility checks: both, Orca-only, Antigravity-only, zero MessageBox errors.
+        const int msgsBefore = testMessageBoxCount;
+        const auto savedAg = g_app.cfg.antigravityPath;
+        const auto savedOrca = g_app.cfg.orcaPath;
+        g_app.cfg.antigravityPath = L"";
+        g_app.state.agFound = false;
+        g_app.state.agVersion.clear();
+        SyncControlsToUi();
+        GetWindowTextW(g_app.btnLaunchAg, name, static_cast<int>(std::size(name)));
+        check(IsWindowEnabled(g_app.btnLaunchAg) && std::wstring(name) == L"启动 Orca",
+              "Orca-only configuration enables launch for Orca without error");
+
+        g_app.cfg.antigravityPath = savedAg;
+        g_app.state.agFound = true;
+        g_app.cfg.orcaPath = L"";
+        g_app.state.orcaFound = false;
+        g_app.state.orcaVersion.clear();
+        SyncControlsToUi();
+        GetWindowTextW(g_app.btnLaunchAg, name, static_cast<int>(std::size(name)));
+        check(IsWindowEnabled(g_app.btnLaunchAg) && std::wstring(name) == L"启动 Antigravity",
+              "Antigravity-only configuration enables launch for Antigravity without error");
+
+        g_app.cfg.orcaPath = savedOrca;
+        g_app.state.orcaFound = true;
+        g_app.state.orcaVersion = L"1.4.0";
+        SyncControlsToUi();
+        check(testMessageBoxCount == msgsBefore, "host compatibility modes produce zero MessageBox errors");
+    }
+    LOGFONTW appFont{}, orcaFont{}, authFont{};
     GetObjectW(reinterpret_cast<HFONT>(SendMessageW(g_app.lblAgTitle, WM_GETFONT, 0, 0)), sizeof(appFont), &appFont);
+    GetObjectW(reinterpret_cast<HFONT>(SendMessageW(g_app.lblOrcaTitle, WM_GETFONT, 0, 0)), sizeof(orcaFont), &orcaFont);
     GetObjectW(reinterpret_cast<HFONT>(SendMessageW(g_app.lblGuardianTitle, WM_GETFONT, 0, 0)), sizeof(authFont), &authFont);
-    check(appFont.lfWeight == FW_NORMAL && authFont.lfWeight == FW_NORMAL,
-          "Antigravity version and approval account use regular text weight");
+    check(appFont.lfWeight == FW_NORMAL && orcaFont.lfWeight == FW_NORMAL && authFont.lfWeight == FW_NORMAL,
+          "Antigravity, Orca and approval account titles use regular text weight");
+    SetFocus(g_app.btnBrowseOrca);
+    SendMessageW(hwnd, WM_COMMAND, ID_BTN_APPS, 0);
+    check(!g_app.appsOpen && GetFocus() == g_app.btnApps, "collapsing apps moves focus back to disclosure button");
     g_app.preferencesOpen = true;
     g_app.cfg.autostart = true;
     g_app.cfg.autoUpdate = true;
@@ -614,6 +690,48 @@ int wmain(int argc, wchar_t** argv) {
         g_app.state.unattendedMode = true;
         UpdateTrayAppearance();
         check(std::wstring(g_app.nid.szTip).find(L"无人值守已开启") != std::wstring::npos, "tray displays unattended mode");
+
+        // Host takeover concurrency, offline/unsynced handling, and tray appearance
+        check(RuntimeState{}.takeoverAntigravity && RuntimeState{}.takeoverOrca, "host takeovers default to enabled");
+        auto hostReply = [&](const char* json, bool isOrca, bool target) {
+            CommandResult cr;
+            cr.started = true;
+            cr.stdoutUtf8 = json;
+            WorkResult result;
+            result.kind = WorkKind::ToggleHostTakeover;
+            result.targetHostIsOrca = isOrca;
+            result.targetHostTakeover = target;
+            ReadHostTakeoverResult(cr, result);
+            return result;
+        };
+        auto hostOffline = hostReply(R"({"ok":true,"persisted":true,"serviceRunning":false,"liveUpdated":false})", true, false);
+        auto hostUnsynced = hostReply(R"({"ok":true,"persisted":true,"serviceRunning":true,"liveUpdated":false})", true, false);
+        check(hostOffline.ok && !hostOffline.hostTakeoverSyncFailed &&
+              !hostUnsynced.ok && hostUnsynced.hostTakeoverSyncFailed,
+              "host takeover offline/live sync results handled properly");
+        g_app.state.takeoverOrca = true;
+        auto staleHostSnap = snapshot();
+        ++g_app.state.hostTakeoverRevision;
+        g_app.busyHostTakeover = true;
+        auto inFlightHost = snapshot();
+        inFlightHost.snapshot.takeoverOrca = false;
+        deliver(std::move(inFlightHost));
+        check(g_app.state.takeoverOrca && !IsWindowEnabled(g_app.btnTakeoverOrca),
+              "host takeover busy state resists stale refresh");
+        const auto hostRev = g_app.state.hostTakeoverRevision;
+        g_app.busyAction = true;
+        deliver(std::move(hostOffline));
+        check(!g_app.state.takeoverOrca && g_app.state.hostTakeoverRevision == hostRev + 1 && !g_app.busyHostTakeover,
+              "host takeover mutation advances revision");
+        deliver(std::move(staleHostSnap));
+        check(!g_app.state.takeoverOrca, "stale refresh cannot overwrite completed host takeover");
+        g_app.state.takeoverAntigravity = false;
+        g_app.state.takeoverOrca = false;
+        UpdateTrayAppearance();
+        check(g_app.nid.hIcon == g_app.iconGray &&
+              std::wstring(g_app.nid.szTip).find(L"宿主接管均已关闭") != std::wstring::npos,
+              "tray grays icon and reports when both host takeovers are disabled");
+
         g_app.state = saved;
         SyncControlsToUi();
     }
@@ -740,8 +858,20 @@ int wmain(int argc, wchar_t** argv) {
         testLayoutDpi = dpi;
         RECT suggested{}; GetWindowRect(hwnd, &suggested);
         SendMessageW(hwnd, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+        g_app.appsOpen = true;
         g_app.preferencesOpen = true;
         SyncControlsToUi();
+        {
+            const auto agT = rect(g_app.lblAgTitle);
+            const auto agS = rect(g_app.btnTakeoverAg);
+            const auto agB = rect(g_app.btnBrowseAg);
+            const auto orcaT = rect(g_app.lblOrcaTitle);
+            const auto orcaS = rect(g_app.btnTakeoverOrca);
+            const auto orcaB = rect(g_app.btnBrowseOrca);
+            check(agT.right <= agS.left && agS.bottom <= agB.top && agB.bottom < orcaT.top &&
+                  orcaT.right <= orcaS.left && orcaS.bottom <= orcaB.top,
+                  dpi == 96 ? "100% Antigravity and Orca rows stay separated" : "150% Antigravity and Orca rows stay separated");
+        }
         SetWindowPos(hwnd, nullptr, 0, 0, Scale(hwnd, kPanelWidth) + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi),
             Scale(hwnd, 360), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         SetPanelScroll(Scale(hwnd, PanelLayout{}.modelLabel - kHeaderHeight - 8));
@@ -792,7 +922,8 @@ int wmain(int argc, wchar_t** argv) {
         // types, since they share the same hover and owner-draw path.
         for (HWND control : {g_app.chkDetailedLogs, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse,
                              g_app.chkUnattendedMode, g_app.chkAutostart, g_app.chkAutoUpdate,
-                             g_app.btnApprovalTakeover, g_app.btnPreferences, g_app.btnRefresh}) {
+                             g_app.btnApprovalTakeover, g_app.btnTakeoverAg, g_app.btnTakeoverOrca,
+                             g_app.btnBrowseOrca, g_app.btnApps, g_app.btnPreferences, g_app.btnRefresh}) {
             RECT bounds{};
             GetClientRect(control, &bounds);
             FillRect(frameDc, &frameBounds, sentinelBrush);
@@ -800,7 +931,8 @@ int wmain(int argc, wchar_t** argv) {
                 GetPixel(frameDc, 0, 0) == RGB(255, 0, 255) && noErase;
             for (bool checked : {false, true}) {
                 g_app.state.detailedLogs = g_app.state.delegateProtectedPaths =
-                    g_app.state.enableDestructiveCommandFuse = g_app.state.unattendedMode = checked;
+                    g_app.state.enableDestructiveCommandFuse = g_app.state.unattendedMode =
+                    g_app.state.takeoverAntigravity = g_app.state.takeoverOrca = checked;
                 g_app.state.takeoverEnabled = checked;
                 g_app.cfg.autostart = g_app.cfg.autoUpdate = checked;
                 for (UINT state : {0u, static_cast<UINT>(ODS_SELECTED), static_cast<UINT>(ODS_FOCUS), static_cast<UINT>(ODS_DISABLED)}) {

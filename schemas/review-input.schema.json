@@ -258,6 +258,7 @@
               "kind": {
                 "enum": [
                   "global_config",
+                  "global_config_without_user_settings",
                   "project_config"
                 ]
               },

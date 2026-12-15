@@ -32,7 +32,7 @@ constexpr DWORD kDwmRound = 2;
 // Approximately two thirds of the 406 x 902 reference, in logical pixels.
 constexpr int kPanelWidth = 272;
 constexpr int kHeaderHeight = 36;
-constexpr int kCompactHeight = 600;
+constexpr int kCompactHeight = 424;
 constexpr int kContentInset = 10;
 constexpr int kBannerSpace = 44;
 // Keep DWM's shadow, without a native caption or caption buttons for Windows to
@@ -60,6 +60,7 @@ struct PanelConfig {
     std::wstring pluginDirectory;
     std::wstring bundleDirectory;
     std::wstring antigravityPath;
+    std::wstring orcaPath;
     bool autoCheckUpdates = true;
     bool autoUpdate = true;
     bool autostart = false;
@@ -123,6 +124,9 @@ struct RuntimeState {
     unsigned destructiveFuseRevision = 0;
     bool unattendedMode = false;
     unsigned unattendedModeRevision = 0;
+    bool takeoverAntigravity = true;
+    bool takeoverOrca = true;
+    unsigned hostTakeoverRevision = 0;
     std::wstring model = kDefaultReviewerModel;
     std::wstring effort = L"low";
     std::vector<ReviewerModel> models = kPresetModels;
@@ -130,6 +134,8 @@ struct RuntimeState {
 
     bool agFound = false;
     std::wstring agVersion;
+    bool orcaFound = false;
+    std::wstring orcaVersion;
     std::wstring guardianAuthStatus;
 
     bool updateChecked = false;
@@ -152,6 +158,7 @@ enum class WorkKind {
     ToggleProtectedDelegation,
     ToggleDestructiveFuse,
     ToggleUnattendedMode,
+    ToggleHostTakeover,
     SetReviewer,
     CompactLogs,
     CheckAndMaybeUpdate,
@@ -189,6 +196,9 @@ struct WorkResult {
     bool destructiveFuseSyncFailed = false;
     bool targetUnattendedMode = false;
     bool unattendedModeSyncFailed = false;
+    bool targetHostIsOrca = false;
+    bool targetHostTakeover = true;
+    bool hostTakeoverSyncFailed = false;
     std::vector<DWORD> runningAntigravityPids;
 };
 
@@ -235,12 +245,15 @@ struct App {
     StatsPeriod period = StatsPeriod::Today;
     std::optional<DateRange> customDates;
     StatsResult stats;
+    bool appsOpen = false;
     bool preferencesOpen = false;
     bool busyReviewer = false;
     bool busyDestructiveFuse = false;
     bool destructiveFuseRefreshPending = false;
     bool busyUnattendedMode = false;
     bool unattendedModeRefreshPending = false;
+    bool busyHostTakeover = false;
+    bool hostTakeoverRefreshPending = false;
     HWND modelDialog = nullptr;
     int scrollY = 0;
     bool needsScroll = false;
@@ -314,10 +327,15 @@ struct App {
     HWND lblVersionInfo = nullptr;
     HWND btnCheckUpdate = nullptr;
 
-    HWND lblAppsTitle = nullptr;
+    HWND btnApps = nullptr;
     HWND lblAgTitle = nullptr;
     HWND lblAgPath = nullptr;
+    HWND btnTakeoverAg = nullptr;
     HWND btnBrowseAg = nullptr;
+    HWND lblOrcaTitle = nullptr;
+    HWND lblOrcaPath = nullptr;
+    HWND btnTakeoverOrca = nullptr;
+    HWND btnBrowseOrca = nullptr;
     HWND lblGuardianTitle = nullptr;
     HWND lblGuardianAuth = nullptr;
     HWND btnDetectEnv = nullptr;
@@ -713,6 +731,7 @@ void SavePanelConfig(const PanelConfig& cfg) {
         setStr("pluginDirectory", cfg.pluginDirectory);
     }
     setStr("antigravityPath", cfg.antigravityPath);
+    setStr("orcaPath", cfg.orcaPath);
     doc.objVal.erase("codexPath");
     setBool("autoCheckUpdates", cfg.autoCheckUpdates);
     setBool("autoUpdate", cfg.autoUpdate);
@@ -727,6 +746,7 @@ void LoadPanelPreferences(PanelConfig& cfg) {
     if (!ReadFileUtf8(PanelSettingsPath(cfg), raw) || !JsonValue::Parse(raw, doc) ||
         doc.kind != JsonValue::Kind::Object) return;
     cfg.antigravityPath = doc.GetWide("antigravityPath");
+    cfg.orcaPath = doc.GetWide("orcaPath");
     cfg.autoCheckUpdates = doc.GetBool("autoCheckUpdates", true);
     cfg.autoUpdate = doc.GetBool("autoUpdate", true);
     if (cfg.portableRoot.empty()) cfg.autostart = doc.GetBool("autostart", false);
@@ -852,12 +872,13 @@ void InitPathsAndConfig(const std::wstring& optPlugin, const std::wstring& optDa
     LoadPanelPreferences(cfg);
 
     // Also inspect installation.json if panel-settings lacked paths
-    if (cfg.antigravityPath.empty()) {
+    if (cfg.antigravityPath.empty() || cfg.orcaPath.empty()) {
         std::string instRaw;
         if (ReadFileUtf8(JoinPath(cfg.dataDirectory, L"installation.json"), instRaw)) {
             JsonValue inst;
             if (JsonValue::Parse(instRaw, inst) && inst.kind == JsonValue::Kind::Object) {
                 if (cfg.antigravityPath.empty()) cfg.antigravityPath = inst.GetWide("antigravityPath");
+                if (cfg.orcaPath.empty()) cfg.orcaPath = inst.GetWide("orcaPath");
             }
         }
     }
@@ -1124,6 +1145,8 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
                 snap.delegateProtectedPaths = app.GetBool("delegateProtectedPaths", true);
                 snap.enableDestructiveCommandFuse = app.GetBool("enableDestructiveCommandFuse", true);
                 snap.unattendedMode = app.GetBool("unattendedMode", false);
+                snap.takeoverAntigravity = app.GetBool("takeoverAntigravity", true);
+                snap.takeoverOrca = app.GetBool("takeoverOrca", true);
             }
         }
     }
@@ -1153,6 +1176,8 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
             snap.delegateProtectedPaths = stJson.GetBool("delegateProtectedPaths", snap.delegateProtectedPaths);
             snap.enableDestructiveCommandFuse = stJson.GetBool("enableDestructiveCommandFuse", snap.enableDestructiveCommandFuse);
             snap.unattendedMode = stJson.GetBool("unattendedMode", snap.unattendedMode);
+            snap.takeoverAntigravity = stJson.GetBool("takeoverAntigravity", snap.takeoverAntigravity);
+            snap.takeoverOrca = stJson.GetBool("takeoverOrca", snap.takeoverOrca);
             snap.serviceBackend = stJson.GetWide("reviewerBackend", L"NativeGuardian");
             snap.serviceDetail = snap.serviceRunning ? L"审批服务运行中" : L"审批服务未运行";
         } else {
@@ -1171,17 +1196,27 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
         std::wstring dArgs = L"\"" + dll + L"\" detect --gemini-root \"" + cfg.geminiRoot + L"\" --data-dir \"" + cfg.dataDirectory + L"\"";
         if (snap.pluginInstalled) dArgs += L" --config \"" + approvalCfg + L"\"";
         if (!cfg.antigravityPath.empty()) dArgs += L" --antigravity \"" + cfg.antigravityPath + L"\"";
+        if (!cfg.orcaPath.empty()) dArgs += L" --orca \"" + cfg.orcaPath + L"\"";
         if (skipLoginCheck) dArgs += L" --skip-login-check";
         CommandResult dRes = RunHiddenCommand(dotnet, dArgs, GetDirectoryName(dll), 18000);
         JsonValue dJson;
         if (dRes.started && !dRes.timedOut && dRes.exitCode == 0 && JsonValue::Parse(dRes.stdoutUtf8, dJson)) {
             if (const auto* ag = dJson.Get("antigravity")) {
                 snap.agFound = ag->GetBool("found", false);
-                snap.agVersion = ag->GetWide("version");
+                snap.agVersion = snap.agFound ? ag->GetWide("version") : L"";
                 auto p = ag->GetWide("path");
                 if (snap.agFound && !p.empty()) {
                     std::lock_guard<std::mutex> lk(g_app.cfgMutex);
                     g_app.cfg.antigravityPath = p;
+                }
+            }
+            if (const auto* orca = dJson.Get("orca")) {
+                snap.orcaFound = orca->GetBool("found", false);
+                snap.orcaVersion = snap.orcaFound ? orca->GetWide("version") : L"";
+                auto p = orca->GetWide("path");
+                if (snap.orcaFound && !p.empty()) {
+                    std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+                    g_app.cfg.orcaPath = p;
                 }
             }
             if (!skipLoginCheck) {
@@ -1195,13 +1230,15 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
         }
     } else {
         snap.agFound = !cfg.antigravityPath.empty() && FileExists(cfg.antigravityPath);
+        snap.orcaFound = !cfg.orcaPath.empty() && FileExists(cfg.orcaPath);
     }
 }
 
 void UpdateTrayAppearance() {
     if (!g_app.hwnd) return;
+    const bool anyHostEnabled = g_app.state.takeoverAntigravity || g_app.state.takeoverOrca;
     const bool active = g_app.state.pluginInstalled && g_app.state.serviceRunning &&
-                        g_app.state.takeoverEnabled.value_or(false);
+                        g_app.state.takeoverEnabled.value_or(false) && anyHostEnabled;
     HICON hIcon = active ? g_app.iconNormal : g_app.iconGray;
     std::wstring tip = L"Gravity Guardian v" + g_app.state.serviceVersion;
     if (!g_app.state.pluginInstalled || !g_app.state.serviceRunning) {
@@ -1210,6 +1247,8 @@ void UpdateTrayAppearance() {
         tip += L" · 接管状态未知";
     } else if (g_app.state.takeoverEnabled == false) {
         tip += L" · 插件接管已关闭";
+    } else if (!anyHostEnabled) {
+        tip += L" · 宿主接管均已关闭";
     } else if (g_app.state.updateAvailable) {
         tip += L" · 发现新版本 v" + g_app.state.availableUpdate.version;
     } else if (g_app.state.detailedLogs || g_app.state.guardianAuthStatus != L"credentials_found") {
@@ -1252,7 +1291,10 @@ void SyncControlsToUi() {
     InvalidateRect(g_app.btnHeaderUpdate, nullptr, FALSE);
     InvalidateRect(g_app.btnRefresh, nullptr, FALSE);
     SetWindowTextW(g_app.btnServiceAction, s.pluginInstalled ? (s.serviceRunning ? L"重启服务" : L"启动服务") : (g_app.cfg.portableRoot.empty() ? L"安装插件" : L"连接 Antigravity"));
-    EnableWindow(g_app.btnLaunchAg, !cfgCopy.antigravityPath.empty() && FileExists(cfgCopy.antigravityPath));
+    const bool hasAg = !cfgCopy.antigravityPath.empty() && FileExists(cfgCopy.antigravityPath);
+    const bool hasOrca = !cfgCopy.orcaPath.empty() && FileExists(cfgCopy.orcaPath);
+    SetWindowTextW(g_app.btnLaunchAg, (!hasAg && hasOrca) ? L"启动 Orca" : L"启动 Antigravity");
+    EnableWindow(g_app.btnLaunchAg, hasAg || hasOrca);
 
     // Update banner
     if (s.updateAvailable) {
@@ -1347,10 +1389,36 @@ void SyncControlsToUi() {
     SetWindowTextW(g_app.lblVersionInfo, L"v" PANEL_VERSION_WIDE);
 
     // Environment
-    std::wstring agText = cfgCopy.antigravityPath.empty() ? L"未检测到，请手动选择" : cfgCopy.antigravityPath;
+    std::wstring appsSummary = L"应用与插件";
+    if (hasAg && hasOrca) appsSummary += L" · Antigravity · Orca";
+    else if (hasAg) appsSummary += L" · Antigravity";
+    else if (hasOrca) appsSummary += L" · Orca";
+    SetWindowTextW(g_app.btnApps, appsSummary.c_str());
+    SetControlTooltip(g_app.btnApps, appsSummary.c_str());
+
+    std::wstring agText = cfgCopy.antigravityPath.empty() ? L"未检测到（可选）" : cfgCopy.antigravityPath;
     SetWindowTextW(g_app.lblAgTitle, (s.agVersion.empty() ? L"Antigravity" : L"Antigravity · v" + s.agVersion).c_str());
     SetWindowTextW(g_app.lblAgPath, agText.c_str());
     SetControlTooltip(g_app.lblAgPath, agText.c_str());
+
+    std::wstring orcaText = cfgCopy.orcaPath.empty() ? L"未检测到（可选）" : cfgCopy.orcaPath;
+    SetWindowTextW(g_app.lblOrcaTitle, (s.orcaVersion.empty() ? L"Orca" : L"Orca · v" + s.orcaVersion).c_str());
+    SetWindowTextW(g_app.lblOrcaPath, orcaText.c_str());
+    SetControlTooltip(g_app.lblOrcaPath, orcaText.c_str());
+
+    const bool hostToggleEnabled = s.pluginInstalled && !g_app.busyHostTakeover && !actionBusy;
+    const wchar_t* masterOffSuffix = s.takeoverEnabled == false ? L"（总接管开关当前已关闭）" : L"";
+    const std::wstring agSwitchTip = std::wstring(s.takeoverAntigravity ? L"关闭 Antigravity 接管" : L"开启 Antigravity 接管") + masterOffSuffix;
+    const std::wstring orcaSwitchTip = std::wstring(s.takeoverOrca ? L"关闭 Orca 接管" : L"开启 Orca 接管") + masterOffSuffix;
+    SetWindowTextW(g_app.btnTakeoverAg, agSwitchTip.c_str());
+    SetControlTooltip(g_app.btnTakeoverAg, agSwitchTip.c_str());
+    EnableWindow(g_app.btnTakeoverAg, hostToggleEnabled);
+    InvalidateRect(g_app.btnTakeoverAg, nullptr, FALSE);
+
+    SetWindowTextW(g_app.btnTakeoverOrca, orcaSwitchTip.c_str());
+    SetControlTooltip(g_app.btnTakeoverOrca, orcaSwitchTip.c_str());
+    EnableWindow(g_app.btnTakeoverOrca, hostToggleEnabled);
+    InvalidateRect(g_app.btnTakeoverOrca, nullptr, FALSE);
 
     const wchar_t* authText = L"未检测";
     if (s.guardianAuthStatus == L"credentials_found") authText = L"已读取本机凭据";
@@ -1879,6 +1947,50 @@ void StartUnattendedModeWorker(bool enable) {
     }).detach();
 }
 
+void ReadHostTakeoverResult(const CommandResult& cr, WorkResult& res) {
+    JsonValue reply;
+    const bool saved = cr.started && !cr.timedOut && cr.exitCode == 0 &&
+        JsonValue::Parse(cr.stdoutUtf8, reply) && reply.GetBool("ok") && reply.GetBool("persisted");
+    res.hostTakeoverSyncFailed = saved && reply.GetBool("serviceRunning", true) && !reply.GetBool("liveUpdated");
+    res.ok = saved && !res.hostTakeoverSyncFailed;
+    if (res.hostTakeoverSyncFailed)
+        res.message = L"配置已保存，但未能实时同步到运行中的服务，请稍后重试或重启服务";
+    else if (!res.ok) res.message = L"切换宿主接管失败: " + Utf8ToWide(cr.stderrUtf8);
+}
+
+bool TakeHostTakeoverRefresh() {
+    if (!g_app.hostTakeoverRefreshPending || g_app.busyRefresh) return false;
+    g_app.hostTakeoverRefreshPending = false;
+    return true;
+}
+
+void StartHostTakeoverWorker(bool isOrca, bool enable) {
+    if (g_app.busyAction.exchange(true)) return;
+    SyncControlsToUi();
+    g_app.busyHostTakeover = true;
+    ++g_app.state.hostTakeoverRevision;
+    SyncControlsToUi();
+    PanelConfig cfgCopy;
+    {
+        std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+        cfgCopy = g_app.cfg;
+    }
+    std::thread([cfgCopy, isOrca, enable]() {
+        std::wstring dotnet = GetDotnetExe(cfgCopy);
+        std::wstring dll = GetAssemblyDll(cfgCopy);
+        std::wstring appCfg = ApprovalConfigPath(cfgCopy);
+        std::wstring args = L"\"" + dll + L"\" set-host-takeover --config \"" + appCfg + L"\" --host " +
+            (isOrca ? L"orca" : L"antigravity") + L" --enabled " + (enable ? L"true" : L"false");
+        CommandResult cr = RunHiddenCommand(dotnet, args, cfgCopy.pluginDirectory, 8000);
+        auto res = std::make_unique<WorkResult>();
+        res->kind = WorkKind::ToggleHostTakeover;
+        res->targetHostIsOrca = isOrca;
+        res->targetHostTakeover = enable;
+        ReadHostTakeoverResult(cr, *res);
+        PostWorkResult(std::move(res));
+    }).detach();
+}
+
 void StartServiceWorker() {
     if (g_app.busyAction.exchange(true)) return;
     SyncControlsToUi();
@@ -2041,6 +2153,7 @@ void StartInstallScriptWorker() {
                             L" -WaitPid " + std::to_wstring(GetCurrentProcessId()) +
                             L" -RelaunchPanel -ShowResult -CleanupBundlePath";
         if (!cfgCopy.antigravityPath.empty()) args += L" -AntigravityPath \"" + cfgCopy.antigravityPath + L"\"";
+        if (!cfgCopy.orcaPath.empty()) args += L" -OrcaPath \"" + cfgCopy.orcaPath + L"\"";
         if (!LaunchDetached(psExe, args, sysDir, true)) {
             g_app.busyAction = false;
             SyncControlsToUi();
@@ -2068,6 +2181,7 @@ void StartInstallScriptWorker() {
         std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + script + L"\" -GeminiRoot \"" + cfgCopy.geminiRoot +
                             L"\" -DataDirectory \"" + cfgCopy.dataDirectory + L"\"";
         if (!cfgCopy.antigravityPath.empty()) args += L" -AntigravityPath \"" + cfgCopy.antigravityPath + L"\"";
+        if (!cfgCopy.orcaPath.empty()) args += L" -OrcaPath \"" + cfgCopy.orcaPath + L"\"";
 
         CommandResult cr = RunHiddenCommand(psExe, args, workDir, cfgCopy.portableRoot.empty() ? 45000 : 120000);
         QueryCoreSnapshot(cfgCopy, snapBase, false, true);
@@ -2130,14 +2244,17 @@ void LaunchAntigravityAction() {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
         cfgCopy = g_app.cfg;
     }
-    if (cfgCopy.antigravityPath.empty() || !FileExists(cfgCopy.antigravityPath)) {
-        MessageBoxW(g_app.hwnd, L"未找到 Antigravity.exe，请先点击下方“更改...”指定路径。", L"启动 Antigravity", MB_OK | MB_ICONINFORMATION);
+    const bool hasAg = !cfgCopy.antigravityPath.empty() && FileExists(cfgCopy.antigravityPath);
+    const bool hasOrca = !cfgCopy.orcaPath.empty() && FileExists(cfgCopy.orcaPath);
+    const std::wstring targetPath = hasAg ? cfgCopy.antigravityPath : (hasOrca ? cfgCopy.orcaPath : L"");
+    if (targetPath.empty()) {
+        MessageBoxW(g_app.hwnd, L"未找到 Antigravity 或 Orca 可执行文件，请先展开“应用与插件”点击“更改…”指定路径。", L"启动应用", MB_OK | MB_ICONINFORMATION);
         return;
     }
     if (g_app.busyAction.exchange(true)) return;
     SyncControlsToUi();
     const bool ensureService = g_app.state.pluginInstalled && !g_app.state.serviceRunning;
-    std::thread([cfgCopy, ensureService]() {
+    std::thread([cfgCopy, targetPath, ensureService]() {
         if (ensureService) {
             const auto dotnet = GetDotnetExe(cfgCopy);
             const auto dll = GetAssemblyDll(cfgCopy);
@@ -2146,7 +2263,7 @@ void LaunchAntigravityAction() {
         }
         auto result = std::make_unique<WorkResult>();
         result->kind = WorkKind::LaunchAntigravity;
-        result->ok = LaunchDetached(cfgCopy.antigravityPath, L"", GetDirectoryName(cfgCopy.antigravityPath), false);
+        result->ok = LaunchDetached(targetPath, L"", GetDirectoryName(targetPath), false);
         PostWorkResult(std::move(result));
     }).detach();
 }
@@ -2161,9 +2278,16 @@ void ShowPanelWindow() {
 void ShowTrayContextMenu() {
     POINT pt{};
     GetCursorPos(&pt);
+    PanelConfig cfgCopy;
+    {
+        std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+        cfgCopy = g_app.cfg;
+    }
+    const bool hasAg = !cfgCopy.antigravityPath.empty() && FileExists(cfgCopy.antigravityPath);
+    const bool hasOrca = !cfgCopy.orcaPath.empty() && FileExists(cfgCopy.orcaPath);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_MENU_OPEN, L"打开控制面板");
-    AppendMenuW(menu, MF_STRING, ID_MENU_LAUNCH_AG, L"启动 Antigravity");
+    AppendMenuW(menu, MF_STRING, ID_MENU_LAUNCH_AG, (!hasAg && hasOrca) ? L"启动 Orca" : L"启动 Antigravity");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_MENU_REFRESH, L"刷新状态与统计");
     AppendMenuW(menu, MF_STRING, ID_MENU_CHECK_UPDATE, L"检查更新");
@@ -2298,10 +2422,15 @@ void CreateChildControls(HWND hwnd) {
     g_app.lblPricingNote = label(L"", SS_ENDELLIPSIS);
     g_app.btnOpenPricing = button(L"修改单价", ID_BTN_OPEN_PRICING);
 
-    g_app.lblAppsTitle = label(L"应用与插件");
-    g_app.lblAgTitle = label(L"Antigravity");
+    g_app.btnApps = button(L"应用与插件", ID_BTN_APPS);
+    g_app.lblAgTitle = label(L"Antigravity", SS_ENDELLIPSIS);
     g_app.lblAgPath = label(L"", SS_PATHELLIPSIS);
+    g_app.btnTakeoverAg = button(L"切换 Antigravity 接管", ID_BTN_TAKEOVER_AG);
     g_app.btnBrowseAg = button(L"更改…", ID_BTN_BROWSE_AG);
+    g_app.lblOrcaTitle = label(L"Orca", SS_ENDELLIPSIS);
+    g_app.lblOrcaPath = label(L"", SS_PATHELLIPSIS);
+    g_app.btnTakeoverOrca = button(L"切换 Orca 接管", ID_BTN_TAKEOVER_ORCA);
+    g_app.btnBrowseOrca = button(L"更改…", ID_BTN_BROWSE_ORCA);
     g_app.lblGuardianTitle = label(L"审批账号");
     g_app.lblGuardianAuth = label(L"", SS_ENDELLIPSIS);
     g_app.btnDetectEnv = button(L"检测", ID_BTN_DETECT_ENV);
@@ -2342,7 +2471,8 @@ void CreateChildControls(HWND hwnd) {
         hwnd, nullptr, g_app.hInst, nullptr);
     SendMessageW(g_app.tooltip, TTM_SETMAXTIPWIDTH, 0, Scale(hwnd, 360));
     for (HWND control : {g_app.btnHeaderUpdate, g_app.btnGitHub, g_app.btnRefresh, g_app.btnHide,
-                         g_app.btnStatsDate, g_app.btnApprovalTakeover, g_app.lblStatus, g_app.lblAgPath,
+                         g_app.btnStatsDate, g_app.btnApprovalTakeover, g_app.lblStatus, g_app.btnApps,
+                         g_app.btnTakeoverAg, g_app.lblAgPath, g_app.btnTakeoverOrca, g_app.lblOrcaPath,
                          g_app.lblStatsSub, g_app.lblStatsTokenDetail, g_app.lblStatsCacheTitle,
                          g_app.lblStatsCacheRate, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse, g_app.chkUnattendedMode, g_app.btnCheckUpdate}) {
         wchar_t text[96]{};
@@ -2368,7 +2498,7 @@ struct PanelLayout {
     int stats = 116 + (HasUpdateBanner() ? kBannerSpace : 0);
     int pricing = stats + 172;
     int apps = pricing + 64;
-    int prefs = apps + 212;
+    int prefs = apps + (g_app.appsOpen ? 252 : 36);
     int modelLabel = prefs + 44;
     int modelCombo = modelLabel + 20;
     int effortLabel = modelCombo + 34;
@@ -2383,7 +2513,7 @@ void PositionControls(const PanelLayout& layout) {
     auto& a = g_app;
     auto S = [&](int dip) { return Scale(a.hwnd, dip); };
     const bool showBanner = HasUpdateBanner();
-    HDWP hdwp = BeginDeferWindowPos(56);
+    HDWP hdwp = BeginDeferWindowPos(64);
     auto place = [&](HWND control, HFONT font, int x, int y, int w, int h, bool show = true, bool header = false) {
         if (reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) != font)
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
@@ -2439,18 +2569,24 @@ void PositionControls(const PanelLayout& layout) {
     place(a.btnOpenPricing, a.fontSmall, 204, pricing + 11, 58, 24);
 
     const int apps = layout.apps;
-    place(a.lblAppsTitle, a.fontHeading, 10, apps + 15, 252, 17);
-    place(a.lblAgTitle, a.fontRegular, 32, apps + 47, 184, 17);
-    place(a.lblAgPath, a.fontSmall, 32, apps + 69, 184, 15);
-    place(a.btnBrowseAg, a.fontSmall, 222, apps + 51, 40, 24);
-    place(a.lblGuardianTitle, a.fontRegular, 32, apps + 109, 184, 17);
-    place(a.lblGuardianAuth, a.fontSmall, 32, apps + 131, 184, 15);
-    place(a.btnDetectEnv, a.fontSmall, 222, apps + 113, 40, 24);
-    place(a.btnInstallRepair, a.fontSmall, 10, apps + 169, 122, 25);
-    place(a.btnUninstall, a.fontSmall, 140, apps + 169, 122, 25);
+    const bool appsShown = a.appsOpen;
+    place(a.btnApps, a.fontSmall, 10, apps + 1, 252, 34);
+    place(a.lblAgTitle, a.fontRegular, 32, apps + 44, 194, 17, appsShown);
+    place(a.btnTakeoverAg, a.fontSmall, 232, apps + 43, 30, 19, appsShown);
+    place(a.lblAgPath, a.fontSmall, 32, apps + 67, 186, 16, appsShown);
+    place(a.btnBrowseAg, a.fontSmall, 222, apps + 65, 40, 20, appsShown);
+    place(a.lblOrcaTitle, a.fontRegular, 32, apps + 102, 194, 17, appsShown);
+    place(a.btnTakeoverOrca, a.fontSmall, 232, apps + 101, 30, 19, appsShown);
+    place(a.lblOrcaPath, a.fontSmall, 32, apps + 125, 186, 16, appsShown);
+    place(a.btnBrowseOrca, a.fontSmall, 222, apps + 123, 40, 20, appsShown);
+    place(a.lblGuardianTitle, a.fontRegular, 32, apps + 160, 184, 17, appsShown);
+    place(a.lblGuardianAuth, a.fontSmall, 32, apps + 182, 184, 15, appsShown);
+    place(a.btnDetectEnv, a.fontSmall, 222, apps + 164, 40, 24, appsShown);
+    place(a.btnInstallRepair, a.fontSmall, 10, apps + 212, 122, 25, appsShown);
+    place(a.btnUninstall, a.fontSmall, 140, apps + 212, 122, 25, appsShown);
 
     const int prefs = layout.logging - 47;
-    place(a.btnPreferences, a.fontSmall, 10, layout.prefs, 252, 36);
+    place(a.btnPreferences, a.fontSmall, 10, layout.prefs + 1, 252, 34);
     const bool expanded = a.preferencesOpen;
     place(a.lblModel, a.fontSmall, 10, layout.modelLabel, 150, 16, expanded);
     place(a.comboModel, a.fontSmall, 10, layout.modelCombo, 252, 170, expanded);
@@ -2624,10 +2760,19 @@ void DrawLineIcon(HDC hdc, RECT bounds, int id, COLORREF ink) {
             line(12.0f + std::cos(angle) * 7.0f, 12.0f + std::sin(angle) * 7.0f,
                  12.0f + std::cos(angle) * 9.0f, 12.0f + std::sin(angle) * 9.0f);
         }
+    } else if (id == ID_BTN_APPS) {
+        graphics.DrawRectangle(&pen, 3.5f, 3.5f, 6.5f, 6.5f);
+        graphics.DrawRectangle(&pen, 14.0f, 3.5f, 6.5f, 6.5f);
+        graphics.DrawRectangle(&pen, 3.5f, 14.0f, 6.5f, 6.5f);
+        graphics.DrawRectangle(&pen, 14.0f, 14.0f, 6.5f, 6.5f);
     } else if (id == ID_BTN_BROWSE_AG) {
         graphics.DrawRectangle(&pen, 3.0f, 4.0f, 18.0f, 12.0f);
         line(12, 16, 12, 21);
         line(7, 21, 17, 21);
+    } else if (id == ID_BTN_BROWSE_ORCA) {
+        graphics.DrawRectangle(&pen, 3.0f, 4.0f, 18.0f, 16.0f);
+        line(3, 9, 21, 9);
+        line(9, 9, 9, 20);
     } else if (id == ID_BTN_DETECT_ENV) {
         graphics.DrawRectangle(&pen, 3.0f, 4.0f, 18.0f, 16.0f);
         line(7, 9, 10, 12);
@@ -2643,10 +2788,11 @@ void PaintOwnerButton(const DRAWITEMSTRUCT& item) {
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const bool hovered = !disabled && g_app.hoveredControl == item.hwndItem;
-    const bool takeover = item.CtlID == ID_BTN_APPROVAL_TAKEOVER;
+    const bool hostSwitch = item.CtlID == ID_BTN_TAKEOVER_AG || item.CtlID == ID_BTN_TAKEOVER_ORCA;
+    const bool takeover = item.CtlID == ID_BTN_APPROVAL_TAKEOVER || hostSwitch;
     const bool checkbox = item.CtlID == ID_CHK_DETAILED_LOGS || item.CtlID == ID_CHK_PROTECTED_DELEGATION || item.CtlID == ID_CHK_DESTRUCTIVE_FUSE || item.CtlID == ID_CHK_UNATTENDED_MODE || item.CtlID == ID_CHK_AUTOSTART || item.CtlID == ID_CHK_AUTO_UPDATE;
     const bool primary = item.CtlID == ID_BTN_LAUNCH_AG || item.CtlID == ID_UPDATE_PRIMARY || item.CtlID == ID_PROGRESS_RETRY;
-    const bool disclosure = item.CtlID == ID_BTN_PREFERENCES;
+    const bool disclosure = item.CtlID == ID_BTN_PREFERENCES || item.CtlID == ID_BTN_APPS;
     const bool danger = item.CtlID == ID_BTN_UNINSTALL;
     const bool header = item.hwndItem == g_app.btnHeaderUpdate || item.hwndItem == g_app.btnGitHub ||
                         item.hwndItem == g_app.btnRefresh || item.hwndItem == g_app.btnHide;
@@ -2685,15 +2831,28 @@ void PaintOwnerButton(const DRAWITEMSTRUCT& item) {
     }
     const int cy = (rc.top + rc.bottom) / 2;
     if (takeover) {
-        const bool enabled = g_app.state.takeoverEnabled.value_or(false);
         const int cx = (rc.left + rc.right) / 2;
-        const RECT track{cx - S(13), cy - S(7), cx + S(13), cy + S(7)};
-        const COLORREF trackColor = disabled ? RGB(210, 214, 222) : enabled ? (hovered ? kBlueHover : kBlue) : RGB(199, 202, 210);
-        FillRoundedRect(hdc, track, S(14), trackColor, trackColor);
-        const int thumb = enabled ? track.right - S(7) : track.left + S(7);
-        const RECT knob{thumb - S(5), cy - S(5), thumb + S(5), cy + S(5)};
         constexpr COLORREF white = RGB(255, 255, 255);
-        FillRoundedRect(hdc, knob, S(10), white, white);
+        if (hostSwitch) {
+            const bool enabled = item.CtlID == ID_BTN_TAKEOVER_ORCA ? g_app.state.takeoverOrca : g_app.state.takeoverAntigravity;
+            const bool masterPaused = g_app.state.takeoverEnabled == false;
+            const RECT track{cx - S(11), cy - S(6), cx + S(11), cy + S(6)};
+            const COLORREF trackColor = disabled ? RGB(210, 214, 222)
+                : enabled ? (masterPaused ? RGB(147, 189, 238) : (hovered ? kBlueHover : kBlue))
+                : RGB(199, 202, 210);
+            FillRoundedRect(hdc, track, S(12), trackColor, trackColor);
+            const int thumb = enabled ? track.right - S(6) : track.left + S(6);
+            const RECT knob{thumb - S(4), cy - S(4), thumb + S(4), cy + S(4)};
+            FillRoundedRect(hdc, knob, S(8), white, white);
+        } else {
+            const bool enabled = g_app.state.takeoverEnabled.value_or(false);
+            const RECT track{cx - S(13), cy - S(7), cx + S(13), cy + S(7)};
+            const COLORREF trackColor = disabled ? RGB(210, 214, 222) : enabled ? (hovered ? kBlueHover : kBlue) : RGB(199, 202, 210);
+            FillRoundedRect(hdc, track, S(14), trackColor, trackColor);
+            const int thumb = enabled ? track.right - S(7) : track.left + S(7);
+            const RECT knob{thumb - S(5), cy - S(5), thumb + S(5), cy + S(5)};
+            FillRoundedRect(hdc, knob, S(10), white, white);
+        }
     } else if (checkbox) {
         bool checked = false;
         if (item.CtlID == ID_CHK_DETAILED_LOGS) checked = g_app.state.detailedLogs;
@@ -2756,7 +2915,7 @@ void PaintOwnerButton(const DRAWITEMSTRUCT& item) {
         DrawTextW(hdc, text, -1, &textRect, (disclosure ? DT_LEFT | DT_END_ELLIPSIS : DT_CENTER) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, oldFont);
         if (disclosure) {
-            DrawLineIcon(hdc, {rc.left, cy - S(6), rc.left + S(12), cy + S(6)}, ID_BTN_PREFERENCES, kSecondary);
+            DrawLineIcon(hdc, {rc.left, cy - S(6), rc.left + S(12), cy + S(6)}, static_cast<int>(item.CtlID), kSecondary);
             Gdiplus::Graphics graphics(hdc);
             graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             Gdiplus::Pen chevronPen(Gdiplus::Color(255, static_cast<BYTE>(kTertiary & 0xff),
@@ -2769,7 +2928,8 @@ void PaintOwnerButton(const DRAWITEMSTRUCT& item) {
             const float x = static_cast<float>(rc.right - S(5));
             const float fcy = static_cast<float>(cy);
             const float arm = static_cast<float>(S(3));
-            if (g_app.preferencesOpen) {
+            const bool isOpen = item.CtlID == ID_BTN_APPS ? g_app.appsOpen : g_app.preferencesOpen;
+            if (isOpen) {
                 Gdiplus::PointF arrow[] = {{x - arm, fcy - arm * 0.55f}, {x, fcy + arm * 0.55f}, {x + arm, fcy - arm * 0.55f}};
                 graphics.DrawLines(&chevronPen, arrow, 3);
             } else {
@@ -2832,7 +2992,10 @@ void PaintPanelSurface(HWND hwnd, HDC hdc) {
     };
     for (int y : {layout.stats, layout.pricing, layout.apps, layout.prefs}) separate(y);
     if (HasUpdateBanner()) separate(116);
-    separate(layout.apps + 96, 32);
+    if (g_app.appsOpen) {
+        separate(layout.apps + 94, 32);
+        separate(layout.apps + 152, 32);
+    }
     // Keep numeric columns readable without surrounding them with another box.
     for (int x : {110, 188}) {
         MoveToEx(hdc, S(x), Y(layout.stats + 117), nullptr);
@@ -2847,9 +3010,10 @@ void PaintPanelSurface(HWND hwnd, HDC hdc) {
 
     const COLORREF statusColor = g_app.state.serviceRunning ? kGreen : kTertiary;
     FillRoundedRect(hdc, {S(11), Y(57), S(17), Y(63)}, S(6), statusColor, statusColor);
-    for (int row : {49, 111}) {
-        DrawLineIcon(hdc, {S(10), Y(layout.apps + row), S(24), Y(layout.apps + row + 14)},
-                     row == 49 ? ID_BTN_BROWSE_AG : ID_BTN_DETECT_ENV, kSecondary);
+    if (g_app.appsOpen) {
+        DrawLineIcon(hdc, {S(10), Y(layout.apps + 46), S(24), Y(layout.apps + 60)}, ID_BTN_BROWSE_AG, kSecondary);
+        DrawLineIcon(hdc, {S(10), Y(layout.apps + 104), S(24), Y(layout.apps + 118)}, ID_BTN_BROWSE_ORCA, kSecondary);
+        DrawLineIcon(hdc, {S(10), Y(layout.apps + 162), S(24), Y(layout.apps + 176)}, ID_BTN_DETECT_ENV, kSecondary);
     }
     RestoreDC(hdc, saved);
 
@@ -3379,7 +3543,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                    ctrl == g_app.lblVersionInfo) {
             SetTextColor(hdc, kTertiary);
         } else if (ctrl == g_app.lblStatsCost || ctrl == g_app.lblStatsSub || ctrl == g_app.lblPricingNote ||
-                   ctrl == g_app.lblAgPath || ctrl == g_app.lblGuardianAuth) {
+                   ctrl == g_app.lblAgPath || ctrl == g_app.lblOrcaPath || ctrl == g_app.lblGuardianAuth) {
             SetTextColor(hdc, kSecondary);
         } else {
             SetTextColor(hdc, kText);
@@ -3430,7 +3594,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // Release the shared action slot on the UI thread, together with control sync.
         if (res->kind == WorkKind::ToggleApprovalTakeover || res->kind == WorkKind::ToggleDetailedLogs ||
             res->kind == WorkKind::ToggleProtectedDelegation || res->kind == WorkKind::ToggleDestructiveFuse ||
-            res->kind == WorkKind::ToggleUnattendedMode || res->kind == WorkKind::ServiceEnsure ||
+            res->kind == WorkKind::ToggleUnattendedMode || res->kind == WorkKind::ToggleHostTakeover ||
+            res->kind == WorkKind::ServiceEnsure ||
             res->kind == WorkKind::CompactLogs || res->kind == WorkKind::InstallOrRepair || res->kind == WorkKind::LaunchAntigravity) {
             g_app.busyAction = false;
         }
@@ -3499,6 +3664,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 MessageBoxW(hwnd, res->message.c_str(), L"无人值守设置失败", MB_OK | MB_ICONERROR);
             }
+        } else if (res->kind == WorkKind::ToggleHostTakeover) {
+            g_app.busyAction = false;
+            g_app.busyHostTakeover = false;
+            ++g_app.state.hostTakeoverRevision;
+            if (res->ok) {
+                if (res->targetHostIsOrca) g_app.state.takeoverOrca = res->targetHostTakeover;
+                else g_app.state.takeoverAntigravity = res->targetHostTakeover;
+                SyncControlsToUi();
+            } else {
+                SyncControlsToUi();
+                if (res->hostTakeoverSyncFailed) {
+                    g_app.hostTakeoverRefreshPending = true;
+                    if (TakeHostTakeoverRefresh()) StartRefreshWorker(false, false, true);
+                }
+                MessageBoxW(hwnd, res->message.c_str(), L"宿主接管设置失败", MB_OK | MB_ICONERROR);
+            }
         } else if (res->kind == WorkKind::ToggleProtectedDelegation) {
             if (res->ok) {
                 g_app.state.delegateProtectedPaths = res->targetProtectedDelegation;
@@ -3510,7 +3691,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (res->kind == WorkKind::LaunchAntigravity) {
             SyncControlsToUi();
             if (res->ok) StartRefreshWorker(false, false, true);
-            else MessageBoxW(hwnd, L"无法启动 Antigravity.exe，请检查文件路径和权限。", L"启动失败", MB_OK | MB_ICONERROR);
+            else MessageBoxW(hwnd, L"无法启动应用，请检查文件路径和权限。", L"启动失败", MB_OK | MB_ICONERROR);
         } else if (res->kind == WorkKind::CheckAndMaybeUpdate || res->kind == WorkKind::DownloadUpdate) {
             const bool downloading = g_app.updatePhase == UpdatePhase::Downloading;
             g_app.busyUpdate = false;
@@ -3572,6 +3753,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 res->snapshot.unattendedMode = g_app.state.unattendedMode;
                 res->snapshot.unattendedModeRevision = g_app.state.unattendedModeRevision;
             }
+            if (g_app.busyHostTakeover || res->snapshot.hostTakeoverRevision != g_app.state.hostTakeoverRevision) {
+                res->snapshot.takeoverAntigravity = g_app.state.takeoverAntigravity;
+                res->snapshot.takeoverOrca = g_app.state.takeoverOrca;
+                res->snapshot.hostTakeoverRevision = g_app.state.hostTakeoverRevision;
+            }
             g_app.state = std::move(res->snapshot);
             g_app.state.updateAvailable = updAvail;
             g_app.state.updateDownloaded = updDl;
@@ -3581,6 +3767,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SyncControlsToUi();
             if (TakeDestructiveFuseRefresh()) StartRefreshWorker(false, false, true);
             if (TakeUnattendedModeRefresh()) StartRefreshWorker(false, false, true);
+            if (TakeHostTakeoverRefresh()) StartRefreshWorker(false, false, true);
             if (TakeStartupUpdateCheck(res->kind)) StartCheckUpdateWorker(true);
             if (res->kind == WorkKind::CompactLogs || res->kind == WorkKind::InstallOrRepair)
                 StartStatsWorker();
@@ -3657,6 +3844,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_HIDE:
         case IDCANCEL:
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            break;
+        case ID_BTN_APPS:
+            g_app.appsOpen = !g_app.appsOpen;
+            if (!g_app.appsOpen) {
+                HWND focused = GetFocus();
+                for (HWND child : {g_app.btnTakeoverAg, g_app.btnBrowseAg, g_app.btnTakeoverOrca,
+                                   g_app.btnBrowseOrca, g_app.btnDetectEnv, g_app.btnInstallRepair, g_app.btnUninstall}) {
+                    if (focused && (focused == child || IsChild(child, focused))) {
+                        SetFocus(g_app.btnApps);
+                        break;
+                    }
+                }
+            }
+            ResizePanelToContent();
+            InvalidateRect(g_app.btnApps, nullptr, FALSE);
+            break;
+        case ID_BTN_TAKEOVER_AG:
+            if (HIWORD(wParam) == BN_CLICKED) StartHostTakeoverWorker(false, !g_app.state.takeoverAntigravity);
+            break;
+        case ID_BTN_TAKEOVER_ORCA:
+            if (HIWORD(wParam) == BN_CLICKED) StartHostTakeoverWorker(true, !g_app.state.takeoverOrca);
             break;
         case ID_BTN_PREFERENCES:
             g_app.preferencesOpen = !g_app.preferencesOpen;
@@ -3768,6 +3976,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 {
                     std::lock_guard<std::mutex> lk(g_app.cfgMutex);
                     g_app.cfg.antigravityPath = picked;
+                    SavePanelConfig(g_app.cfg);
+                }
+                StartRefreshWorker(false, true, true);
+            }
+            break;
+        }
+        case ID_BTN_BROWSE_ORCA: {
+            std::wstring picked = BrowseExecutableFile(hwnd, L"选择 Orca.exe", g_app.cfg.orcaPath.c_str());
+            if (!picked.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+                    g_app.cfg.orcaPath = picked;
                     SavePanelConfig(g_app.cfg);
                 }
                 StartRefreshWorker(false, true, true);

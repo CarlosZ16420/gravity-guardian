@@ -20,7 +20,7 @@ $taskConfig = Join-Path $taskGemini 'config'
 $taskData = Join-Path $taskFixture 'data'
 # Start only the approval host, then use invalid-input hook checks. These application
 # paths are placeholders and are never launched; no model or personal login is used.
-$taskExecutables = @{ AntigravityPath = $env:ComSpec }
+$taskExecutables = @{ AntigravityPath = $env:ComSpec; OrcaPath = $env:ComSpec }
 New-Item -ItemType Directory -Path $taskConfig -Force | Out-Null
 $taskOriginal = @{ userSettings = @{ permissionPreset = 'AGENT_PERMISSION_PRESET_AUTO'; globalPermissionGrants = @{ allow = @('command(git status)'); deny = @('write_file(private)') } }; sidecars = @{ other = @{ enabled = $true } } }
 $taskOriginal | ConvertTo-Json -Depth 10 | Set-Utf8NoBom -LiteralPath (Join-Path $taskConfig 'config.json') -Encoding utf8
@@ -50,6 +50,10 @@ $taskPlugin = Join-Path $taskConfig 'plugins/gravity-guardian'
 $taskReview = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskPlugin 'approval.json') -Raw | ConvertFrom-Json
 if ($taskReview.model -ne 'codex-auto-review' -or $taskReview.effort -ne 'low' -or $taskReview.reviewerSettingsVersion -ne 1 -or @($taskReview.customModels).Count -ne 0 -or !$taskReview.enableNativeRouting -or !(Test-Path -LiteralPath $taskReview.policyDirectory)) { throw 'Installed runtime configuration invalid' }
 if ($taskReview.reviewerBackend -ne 'NativeGuardian' -or !$taskReview.enableNativeState -or !(Test-Path -LiteralPath $taskReview.guardianPath)) { throw 'Native Guardian was not installed as the selected backend' }
+$taskExpectedPatterns = @(Get-DefaultTranscriptRootPatterns)
+if (@($taskReview.transcriptRootPatterns).Count -ne $taskExpectedPatterns.Count -or ($taskExpectedPatterns.Count -gt 0 -and $taskReview.transcriptRootPatterns[0] -cne $taskExpectedPatterns[0])) {
+    throw 'Installed approval.json did not populate default transcriptRootPatterns'
+}
 if (![string]::IsNullOrEmpty($taskReview.proxy)) { throw 'Default open-source proxy must be empty' }
 foreach ($expectedAsset in @('pricing.json', 'update-config.json', 'app/GravityGuardian.exe', 'scripts/Apply-Update.ps1')) {
     if (!(Test-Path -LiteralPath (Join-Path $taskPlugin $expectedAsset) -PathType Leaf)) { throw ('Missing expected panel/update asset: ' + $expectedAsset) }
@@ -60,6 +64,7 @@ if (!(Test-Path -LiteralPath (Join-Path $taskPlugin 'host-protected-paths.json')
 $taskInstalledHooks = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskPlugin 'hooks.json') -Raw | ConvertFrom-Json
 if ($null -ne $taskInstalledHooks.'gravity-guardian'.PreInvocation) { throw 'Installed hooks.json should not register PreInvocation' }
 if ($taskReview.escalateAuthorizedDenials -ne $true -or $taskReview.delegateProtectedPaths -ne $true) { throw 'Default escalateAuthorizedDenials and delegateProtectedPaths must be true' }
+if ($taskReview.takeoverAntigravity -ne $true -or $taskReview.takeoverOrca -ne $true) { throw 'Default takeoverAntigravity and takeoverOrca must be true' }
 if ($taskReview.reviewTimeoutSeconds -ne 90 -or $taskReview.hookTimeoutSeconds -ne 100 -or $taskInstalledHooks.'gravity-guardian'.PreToolUse[0].hooks[0].timeout -ne 120) { throw 'Nested review, client, and native hook deadlines are not coordinated' }
 
 & (Join-Path $PSScriptRoot 'Test-Hooks.ps1') -PluginDirectory $taskPlugin
@@ -111,6 +116,7 @@ $taskCustomConfig.reviewerBackend = 'Cli'
 $taskCustomConfig.codexPath = $(if ($env:AG_TEST_CLI_TRIPWIRE) { $env:AG_TEST_CLI_TRIPWIRE } else { Join-Path $taskFixture 'missing-codex.exe' })
 $taskCustomConfig.enableReviewerSessions = $true
 $taskCustomConfig.enableNativeState = $false
+$taskCustomConfig.Remove('transcriptRootPatterns')
 $taskCustomConfig | ConvertTo-Json -Depth 20 | Set-Utf8NoBom -LiteralPath (Join-Path $taskPlugin 'approval.json') -Encoding utf8
 $taskOldPanel = Join-Path $taskData 'panel-settings.json'
 $taskOldPanelConfig = Get-Content -Encoding UTF8 -LiteralPath $taskOldPanel -Raw | ConvertFrom-JsonHashtable
@@ -155,6 +161,17 @@ Write-Host 'PASS repair preserved selected model, effort and custom models'
 if ($taskMigrated.reviewerBackend -ne 'NativeGuardian' -or !$taskMigrated.enableNativeState -or
     $taskMigrated.ContainsKey('codexPath') -or $taskMigrated.ContainsKey('enableReviewerSessions') -or
     $taskMigrated.codexHome -ne $taskFixtureHome) { throw 'Legacy config migration did not preserve auth or remove CLI settings' }
+if (@($taskMigrated.transcriptRootPatterns).Count -ne $taskExpectedPatterns.Count -or ($taskExpectedPatterns.Count -gt 0 -and $taskMigrated.transcriptRootPatterns[0] -cne $taskExpectedPatterns[0])) {
+    throw 'Repair did not populate default transcriptRootPatterns when absent from legacy config'
+}
+$taskCustomPattern = Join-Path $taskFixture 'custom-orca/agy-sessions/*/brain'
+$taskMigrated.transcriptRootPatterns = @($taskCustomPattern)
+$taskMigrated | ConvertTo-Json -Depth 20 | Set-Utf8NoBom -LiteralPath $taskReviewPath -Encoding utf8
+& (Join-Path $PSScriptRoot 'Install.ps1') -GeminiRoot $taskGemini -DataDirectory $taskData @taskExecutables -ReviewRouting ModelOnly | Out-Null
+$taskPreservedPatterns = Get-Content -Encoding UTF8 -LiteralPath $taskReviewPath -Raw | ConvertFrom-JsonHashtable
+if (@($taskPreservedPatterns.transcriptRootPatterns).Count -ne 1 -or $taskPreservedPatterns.transcriptRootPatterns[0] -cne $taskCustomPattern) {
+    throw 'Repair overwrote user-customized transcriptRootPatterns'
+}
 $taskMigratedPanel = Get-Content -Encoding UTF8 -LiteralPath $taskOldPanel -Raw | ConvertFrom-JsonHashtable
 if ($taskMigratedPanel.ContainsKey('codexPath') -or $taskMigratedPanel.autoCheckUpdates) { throw 'Panel config migration lost a preference or retained a CLI path' }
 Write-Host 'PASS install/repair migrated a CLI configuration and retained the native credential location'
@@ -251,4 +268,67 @@ if ($taskRestoredProject.settings.permissionPreset -ne 'AGENT_PERMISSION_PRESET_
 if ((Get-Content -Encoding UTF8 -LiteralPath $taskUserModeFile -Raw | ConvertFrom-Json).settings.permissionPreset -ne 'AGENT_PERMISSION_PRESET_REQUEST_REVIEW') { throw 'Uninstall overwrote later user mode selection' }
 
 Write-Host 'PASS Windows PowerShell installed uninstaller removed the program and all app data, and restored original settings'
+
+# CLI-only config.json without userSettings or sidecars.
+$taskCliFixture = Join-Path $taskFixture 'cli-only'
+$taskCliGemini = Join-Path $taskCliFixture '.gemini'
+$taskCliConfigDir = Join-Path $taskCliGemini 'config'
+$taskCliData = Join-Path $taskCliFixture 'data'
+$taskCliConfigPath = Join-Path $taskCliConfigDir 'config.json'
+New-Item -ItemType Directory -Path $taskCliConfigDir -Force | Out-Null
+@{ plugins = @{ demo = @{ enabled = $true } } } | ConvertTo-Json -Depth 10 | Set-Utf8NoBom -LiteralPath $taskCliConfigPath -Encoding utf8
+
+& (Join-Path $PSScriptRoot 'Install.ps1') -GeminiRoot $taskCliGemini -DataDirectory $taskCliData @taskExecutables -ReviewMode Preserve | Out-Null
+$taskCliPlugin = Join-Path $taskCliConfigDir 'plugins/gravity-guardian'
+$taskCliApprovalPath = Join-Path $taskCliPlugin 'approval.json'
+$taskCliInstalled = Get-Content -Encoding UTF8 -LiteralPath $taskCliConfigPath -Raw | ConvertFrom-JsonHashtable
+if (!$taskCliInstalled.plugins.demo.enabled -or !$taskCliInstalled.sidecars.'gravity-guardian/reviewer'.enabled) {
+    throw 'CLI-only Preserve install failed to keep plugins or enable sidecar'
+}
+$taskOrcaTestPattern = Join-Path $taskCliFixture 'orca-test/agy-sessions/*/brain'
+New-Item -ItemType Directory -Path (Join-Path $taskCliFixture 'orca-test/agy-sessions/abcdef0123456789/brain') -Force | Out-Null
+$taskCliApproval = Get-Content -Encoding UTF8 -LiteralPath $taskCliApprovalPath -Raw | ConvertFrom-JsonHashtable
+$taskCliApproval.transcriptRootPatterns = @($taskOrcaTestPattern)
+$taskCliApproval | ConvertTo-Json -Depth 20 | Set-Utf8NoBom -LiteralPath $taskCliApprovalPath -Encoding utf8
+$taskDoctorOut = ((& (Join-Path $PSScriptRoot 'Doctor.ps1') -DataDirectory $taskCliData -SkipGuardianAuthCheck 6>&1) | ForEach-Object { [string]$_ }) -join "`n"
+if (!$taskDoctorOut.Contains('Dynamic transcript root patterns (1):') -or !$taskDoctorOut.Contains('1 matching session directories') -or !$taskDoctorOut.Contains('Host takeover (Antigravity/Orca): true/true')) {
+    throw ('Doctor did not report dynamic transcript root pattern match count or host takeover flags: ' + $taskDoctorOut)
+}
+# Simulate CLI rewriting config.json without userSettings while installed; Doctor should warn, not fail.
+$taskSavedCli = Get-Content -Encoding UTF8 -LiteralPath $taskCliConfigPath -Raw
+$taskNoUser = Get-Content -Encoding UTF8 -LiteralPath $taskCliConfigPath -Raw | ConvertFrom-JsonHashtable
+$taskNoUser.Remove('userSettings')
+$taskNoUser | ConvertTo-Json -Depth 10 | Set-Utf8NoBom -LiteralPath $taskCliConfigPath -Encoding utf8
+$taskWarnDoctor = (& (Join-Path $PSScriptRoot 'Doctor.ps1') -DataDirectory $taskCliData -SkipGuardianAuthCheck 3>&1) | ForEach-Object { [string]$_ }
+if (!($taskWarnDoctor -join "`n").Contains('Native userSettings is absent')) {
+    throw 'Doctor did not warn about absent userSettings in CLI-only config'
+}
+Set-Utf8NoBom -LiteralPath $taskCliConfigPath -Content $taskSavedCli -Encoding utf8
+
+& (Join-Path $taskCliPlugin 'scripts/Uninstall.ps1') -DataDirectory $taskCliData -PurgeData | Out-Null
+$taskCliUninstalled = Get-Content -Encoding UTF8 -LiteralPath $taskCliConfigPath -Raw | ConvertFrom-JsonHashtable
+if ($taskCliUninstalled.ContainsKey('userSettings') -or $taskCliUninstalled.ContainsKey('sidecars') -or !$taskCliUninstalled.plugins.demo.enabled) {
+    throw 'CLI-only Preserve uninstall left empty userSettings/sidecars or lost plugins'
+}
+
+& (Join-Path $PSScriptRoot 'Install.ps1') -GeminiRoot $taskCliGemini -DataDirectory $taskCliData @taskExecutables -ReviewMode Codex -NoStart | Out-Null
+$taskCliCodex = Get-Content -Encoding UTF8 -LiteralPath $taskCliConfigPath -Raw | ConvertFrom-JsonHashtable
+if ($taskCliCodex.userSettings.permissionPreset -cne 'AGENT_PERMISSION_PRESET_DEFAULT' -or !$taskCliCodex.userSettings.enableTerminalSandbox) {
+    throw 'CLI-only Codex install did not populate native userSettings'
+}
+& (Join-Path $taskCliPlugin 'scripts/Uninstall.ps1') -DataDirectory $taskCliData -PurgeData | Out-Null
+$taskCliCodexUninstalled = Get-Content -Encoding UTF8 -LiteralPath $taskCliConfigPath -Raw | ConvertFrom-JsonHashtable
+if ($taskCliCodexUninstalled.ContainsKey('userSettings') -or $taskCliCodexUninstalled.ContainsKey('sidecars') -or !$taskCliCodexUninstalled.plugins.demo.enabled) {
+    throw 'CLI-only Codex uninstall left empty userSettings/sidecars or lost plugins'
+}
+
+@{ userSettings = 'bad' } | ConvertTo-Json -Depth 4 | Set-Utf8NoBom -LiteralPath $taskCliConfigPath -Encoding utf8
+$taskRejectedBad = $false
+try {
+    & (Join-Path $PSScriptRoot 'Install.ps1') -GeminiRoot $taskCliGemini -DataDirectory $taskCliData @taskExecutables -NoStart | Out-Null
+} catch {
+    $taskRejectedBad = $_.Exception.Message -like '*Unknown Antigravity settings layout*'
+}
+if (!$taskRejectedBad) { throw 'Install accepted malformed non-object userSettings' }
+Write-Host 'PASS CLI-only config.json install, Doctor pattern reporting, uninstall cleanup, and malformed schema rejection'
 $global:LASTEXITCODE = 0

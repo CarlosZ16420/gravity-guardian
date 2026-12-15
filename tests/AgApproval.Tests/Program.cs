@@ -991,6 +991,7 @@ await Test("authorized denials escalate to force_ask while lower authorizations 
 await AuditRegressionTests.RunAsync(scratch,settings,await ReviewContext.BuildAsync(Payload(),settings,default),Test);
 await NativeGuardianTests.RunAsync(settings,policy,Test);
 await PanelCoreTests.RunAsync(settings,scratch,Test);
+await ConversationRootsTests.RunAsync(root,scratch,settings,policy,Test);
 Console.WriteLine($"{passed} tests passed.");
 return 0;
 

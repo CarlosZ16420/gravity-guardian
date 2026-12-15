@@ -21,10 +21,11 @@ public static class Program
             if (command == "detect")
             {
                 string? agOpt = Option(args, "--antigravity");
+                string? orcaOpt = Option(args, "--orca");
                 string? geminiRoot = Option(args, "--gemini-root");
                 string? dataDir = Option(args, "--data-dir");
                 bool skipLogin = args.Contains("--skip-login-check");
-                Console.WriteLine(Json.Encode(EnvironmentDiscovery.DetectAll(agOpt, geminiRoot, dataDir, skipLogin, Option(args, "--config"))));
+                Console.WriteLine(Json.Encode(EnvironmentDiscovery.DetectAll(agOpt, geminiRoot, dataDir, skipLogin, Option(args, "--config"), orcaOpt)));
                 return 0;
             }
             if (command == "stats")
@@ -174,6 +175,53 @@ public static class Program
                 Console.WriteLine(Json.Encode(new { ok = true, persisted = true, serviceRunning, liveUpdated, liveError, unattendedMode = s.UnattendedMode }));
                 return 0;
             }
+            if (command == "set-host-takeover")
+            {
+                config = Path.GetFullPath(config);
+                await using var configLock = await LockReviewerConfigAsync(config);
+                var hostRaw = Option(args, "--host") ?? throw new InvalidDataException("Missing --host <antigravity|orca>");
+                var host = hostRaw.Trim().ToLowerInvariant();
+                if (host is not ("antigravity" or "orca"))
+                    throw new InvalidDataException("Invalid --host value (expected antigravity or orca)");
+                var enabledRaw = Option(args, "--enabled") ?? throw new InvalidDataException("Missing --enabled <true|false>");
+                bool enabled = enabledRaw.ToLowerInvariant() switch
+                {
+                    "true" or "1" or "yes" => true,
+                    "false" or "0" or "no" => false,
+                    _ => throw new InvalidDataException("Invalid --enabled value")
+                };
+                if (!File.Exists(config)) throw new FileNotFoundException("Configuration file not found", config);
+                var doc = JsonNode.Parse(File.ReadAllText(config))?.AsObject() ?? throw new InvalidDataException("Invalid configuration");
+                doc[host == "orca" ? "takeoverOrca" : "takeoverAntigravity"] = enabled;
+                var tmp = config + ".host-takeover.tmp";
+                try
+                {
+                    File.WriteAllText(tmp, doc.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+                    File.Move(tmp, config, overwrite: true);
+                }
+                finally { File.Delete(tmp); }
+                var s = Settings.Load(config);
+                bool serviceRunning = IsHostRunning(s);
+                bool liveUpdated = false;
+                string? liveError = null;
+                try
+                {
+                    var reply = await RequestAsync(s, new { operation = "set_host_takeover", host, enabled }, TimeSpan.FromSeconds(2));
+                    serviceRunning = true;
+                    liveUpdated = JsonNode.Parse(reply)?["ok"] is JsonValue ok && ok.TryGetValue<bool>(out var accepted) && accepted;
+                    if (!liveUpdated) liveError = "Service did not acknowledge the setting";
+                }
+                catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or JsonException)
+                {
+                    serviceRunning |= IsHostRunning(s);
+                    if (serviceRunning) liveError = e.GetType().Name;
+                }
+                if (!liveUpdated)
+                    ProtectedPathDelegation.TrySync(s, hostActive: false, config);
+                Console.WriteLine(Json.Encode(new { ok = true, persisted = true, serviceRunning, liveUpdated, liveError, host,
+                    takeoverAntigravity = s.TakeoverAntigravity, takeoverOrca = s.TakeoverOrca }));
+                return 0;
+            }
             if (command == "set-protected-delegation")
             {
                 await using var configLock=await LockReviewerConfigAsync(Path.GetFullPath(config));
@@ -229,7 +277,8 @@ public static class Program
                 Console.WriteLine(Json.Encode(new { takeoverEnabled = settings.IsTakeoverEnabled() }));
                 return 0;
             }
-            if (command is ("review" or "chat" or "session" or "post") && !settings.IsTakeoverEnabled())
+            if (command is ("review" or "chat" or "session" or "post") &&
+                (!settings.IsTakeoverEnabled() || (!settings.TakeoverAntigravity && !settings.TakeoverOrca)))
             {
                 if (ProtectedPathDelegation.HasOwnedGrants(settings.DataDirectory))
                     ProtectedPathDelegation.TryRevoke(settings);
@@ -295,6 +344,12 @@ public static class Program
                 using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(settings.HookTimeoutSeconds));
                 var raw = await Json.ReadBoundedAsync(Console.In, settings.MaxInputBytes, ct.Token);
                 var payload = JsonNode.Parse(raw) ?? throw new InvalidDataException("Invalid Hook input");
+                var host = ConversationRoots.IdentifyHost(payload, settings);
+                if (!settings.IsHostTakeoverEnabled(host))
+                {
+                    Console.WriteLine("{\"decision\":\"allow\"}");
+                    return 0;
+                }
                 failurePayload=payload;
                 var result = await RequestAsync(settings, new { operation = "review", payload, deadlineUnixMs=hookDeadline.ToUnixTimeMilliseconds() },ct.Token);
                 var response = System.Text.Json.JsonSerializer.Deserialize<GateResponse>(result, Json.Options) ?? throw new InvalidDataException("Invalid host response");
@@ -307,6 +362,11 @@ public static class Program
                 using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 var input = await Json.ReadBoundedAsync(Console.In, settings.MaxInputBytes, ct.Token);
                 var p = JsonNode.Parse(input);
+                if (!settings.IsHostTakeoverEnabled(ConversationRoots.IdentifyHost(p, settings)))
+                {
+                    Console.WriteLine("{}");
+                    return 0;
+                }
                 await Audit.AppendAsync(settings, new { at = DateTimeOffset.UtcNow, @event = "session_start", conversationId = Json.Text(p,"conversationId") }, ct.Token);
                 Console.WriteLine("{}"); return 0;
             }
@@ -314,6 +374,11 @@ public static class Program
             {
                 using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 var p = JsonNode.Parse(await Json.ReadBoundedAsync(Console.In, settings.MaxInputBytes, ct.Token));
+                if (!settings.IsHostTakeoverEnabled(ConversationRoots.IdentifyHost(p, settings)))
+                {
+                    Console.WriteLine("{}");
+                    return 0;
+                }
                 object completedEvent = settings.DetailedLogsActive
                     ? new { at = DateTimeOffset.UtcNow, @event = "tool_completed", conversationId = Json.Text(p,"conversationId"),
                         stepIdx = p?["stepIdx"]?.GetValue<int>(), tool = Json.Text(p?["toolCall"],"name"), toolIdentity=ToolIdentity(p), hadError = !string.IsNullOrEmpty(Json.Text(p,"error")), payload=p }
@@ -322,7 +387,7 @@ public static class Program
                 await Audit.AppendAsync(settings, completedEvent, ct.Token);
                 Console.WriteLine("{}"); return 0;
             }
-            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-model --model <id> --effort <level>|add-model --id <id> [--name <name>]|remove-model --id <id>|set-logging|set-protected-delegation|set-destructive-fuse|set-unattended-mode|compact-logs|takeover> --config <absolute-file>");
+            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-model --model <id> --effort <level>|add-model --id <id> [--name <name>]|remove-model --id <id>|set-logging|set-protected-delegation|set-destructive-fuse|set-unattended-mode|set-host-takeover|compact-logs|takeover> --config <absolute-file>");
             return 2;
         }
         catch (Exception e)
@@ -559,6 +624,7 @@ public static class Program
                     "set_protected_delegation" => SetProtectedDelegationLive(settings, message, configPath),
                     "set_destructive_fuse" => SetDestructiveFuseLive(settings, message),
                     "set_unattended_mode" => await SetUnattendedModeLiveAsync(settings, message),
+                    "set_host_takeover" => SetHostTakeoverLive(settings, message, configPath),
                     "stats" => UsageStats.Compute(settings.DataDirectory, ResolvePricingPathFromMessage(Json.Text(message, "pricingPath"))),
                     "review" => await gate.ReviewAsync(message?["payload"] ?? throw new InvalidDataException("Missing payload"), deadline.Token),
                     _ => throw new InvalidDataException("Unknown IPC operation")
@@ -681,6 +747,18 @@ public static class Program
         return new { ok = true, delegateProtectedPaths = settings.DelegateProtectedPaths,
             activeProtectedGrants = ProtectedPathDelegation.ReadOwnedGrants(settings.DataDirectory).OrderBy(x => x, StringComparer.Ordinal).ToArray() };
     }
+    private static object SetHostTakeoverLive(Settings settings, JsonNode? message, string? configPath)
+    {
+        var host = Json.Text(message, "host")?.Trim().ToLowerInvariant();
+        if (host is not ("antigravity" or "orca"))
+            throw new InvalidDataException("Invalid host value");
+        if (message?["enabled"] is not JsonValue val || !val.TryGetValue<bool>(out var enabled))
+            throw new InvalidDataException("Missing enabled flag");
+        if (host == "orca") settings.TakeoverOrca = enabled;
+        else settings.TakeoverAntigravity = enabled;
+        ProtectedPathDelegation.TrySync(settings, hostActive: true, configPath);
+        return new { ok = true, host, takeoverAntigravity = settings.TakeoverAntigravity, takeoverOrca = settings.TakeoverOrca };
+    }
     private static string ResolveDataDir(string[] args, string config)
     {
         var portable = StorageLayout.FromConfig(config);
@@ -734,6 +812,8 @@ public static class Program
         delegateProtectedPaths=settings.DelegateProtectedPaths,
         enableDestructiveCommandFuse=settings.EnableDestructiveCommandFuse,
         unattendedMode=settings.UnattendedMode,
+        takeoverAntigravity=settings.TakeoverAntigravity,
+        takeoverOrca=settings.TakeoverOrca,
         activeProtectedGrants=ProtectedPathDelegation.ReadOwnedGrants(settings.DataDirectory).OrderBy(x=>x,StringComparer.Ordinal).ToArray(),
         guardianProtocol=GuardianFacts.Protocol,
         nativeBridgePolicyHash=Json.Hash(GuardianFacts.BridgePolicy),

@@ -196,7 +196,7 @@ public static class ReviewRouting
             if(target==null||!Path.IsPathFullyQualified(target)) return ReviewRoute.Model("Structured read must have an absolute target.");
             if(ScopedRead.IsSafe(target,cwd,workspaces,false,false))
                 return ReviewRoute.Native("workspace_source_read");
-            if(ScopedRead.IsSafeConversationArtifact(target,conversation,settings.TranscriptRoots))
+            if(ScopedRead.IsSafeConversationArtifact(target,conversation,settings.TranscriptRoots,settings.TranscriptRootPatterns))
                 return ReviewRoute.Native("conversation_artifact_read");
             if(ScopedRead.IsSafeSkillDoc(target))
                 return ReviewRoute.Native("verified_skill_doc_read");
@@ -434,26 +434,16 @@ public static class ScopedRead
         }
         catch(Exception e)when(e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException){return false;}
     }
-    public static bool IsSafeConversationArtifact(string target,string conversationId,string[] transcriptRoots)
+    public static bool IsSafeConversationArtifact(string target,string conversationId,string[]? transcriptRoots,string[]? transcriptRootPatterns=null)
     {
         try
         {
-            if(!Guid.TryParse(conversationId,out _)||transcriptRoots==null||transcriptRoots.Length==0)return false;
+            if(!Guid.TryParse(conversationId,out _)||((transcriptRoots==null||transcriptRoots.Length==0)&&(transcriptRootPatterns==null||transcriptRootPatterns.Length==0)))return false;
             if(string.IsNullOrWhiteSpace(target)||!Path.IsPathFullyQualified(target)||target.StartsWith(@"\\")||target.Contains('[')||target.Contains(']')||target.Contains('`')||target.Contains('$')||target.Contains('*')||target.Contains('?'))return false;
             var full=Path.GetFullPath(target);
             if(full[Path.GetPathRoot(full)!.Length..].Contains(':'))return false;
-            string? convRoot=null;
-            foreach(var root in transcriptRoots)
-            {
-                if(string.IsNullOrWhiteSpace(root)||!Path.IsPathFullyQualified(root))continue;
-                var candidate=Path.GetFullPath(Path.Combine(root,conversationId));
-                if(Directory.Exists(candidate)&&Inside(full,candidate)&&!string.Equals(Path.TrimEndingDirectorySeparator(full),Path.TrimEndingDirectorySeparator(candidate),StringComparison.OrdinalIgnoreCase))
-                {
-                    convRoot=candidate;
-                    break;
-                }
-            }
-            if(convRoot==null||!File.Exists(full)||!CleanExisting(full))return false;
+            var convRoot=ConversationRoots.ResolveConversationRoot(target,conversationId,transcriptRoots,transcriptRootPatterns);
+            if(convRoot==null||!Directory.Exists(convRoot)||!File.Exists(full)||!CleanExisting(full))return false;
             var relative=Path.GetRelativePath(convRoot,full);
             var parts=relative.Split(new[]{'\\','/'},StringSplitOptions.RemoveEmptyEntries);
             var ext=Path.GetExtension(full);

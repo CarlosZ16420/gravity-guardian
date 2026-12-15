@@ -210,6 +210,9 @@ if (Test-Path -LiteralPath $taskConfig -PathType Leaf) {
     }
 }
 if ($taskManifest.reviewModeChanges) { Restore-CodexReviewMode -ConfigRoot $taskConfigRoot -Changes @($taskManifest.reviewModeChanges) }
+if ($taskManifest.createdUserSettings -or $taskManifest.createdSidecars) {
+    Remove-CreatedConfigSections -ConfigRoot $taskConfigRoot -CreatedUserSettings ([bool]$taskManifest.createdUserSettings) -CreatedSidecars ([bool]$taskManifest.createdSidecars)
+}
 if ($taskRestoreLauncher) {
     if ((Get-FileHash -LiteralPath $taskLauncher -Algorithm SHA256).Hash -ne $taskManifest.installedLauncherHash) {
         throw 'The launcher changed during uninstall. Check its plugin references before retrying.'

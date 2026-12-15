@@ -164,11 +164,12 @@ function Stop-PortableService($Layout) {
     Start-Sleep -Milliseconds 2200
 }
 
-function Set-PortableSidecar([string]$ConfigRoot, $Value) {
+function Set-PortableSidecar([string]$ConfigRoot, $Value, [switch]$EnsureUserSettings) {
     $path = Join-Path $ConfigRoot 'config.json'
     Assert-CodexModePath $ConfigRoot $path
     $hash = (Get-FileHash -LiteralPath $path).Hash
     $document = Read-PortableJson $path
+    if ($EnsureUserSettings -and !$document.ContainsKey('userSettings')) { $document['userSettings'] = @{} }
     if (!$document.sidecars) { $document.sidecars = @{} }
     if ($null -eq $Value) { $document.sidecars.Remove('gravity-guardian/reviewer') }
     else { $document.sidecars['gravity-guardian/reviewer'] = $Value }
@@ -228,7 +229,10 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
         if (!(Test-Path -LiteralPath (Join-Path $Layout.app $required) -PathType Leaf)) { throw ('Missing portable program file: ' + $required) }
     }
     $hostSettings = Read-PortableJson (Join-Path $configRoot 'config.json')
-    if (!$hostSettings -or !$hostSettings.ContainsKey('userSettings')) { throw 'Open Antigravity once before connecting Gravity Guardian' }
+    if ($null -eq $hostSettings) { throw 'Open Antigravity once before connecting Gravity Guardian' }
+    Assert-ValidAntigravityConfigDocument $hostSettings 'Open Antigravity once before connecting Gravity Guardian'
+    $createdUserSettings = !$hostSettings.ContainsKey('userSettings')
+    $createdSidecars = !$hostSettings.ContainsKey('sidecars')
     if (!$hostSettings.sidecars) { $hostSettings.sidecars=@{} }
     $binding = Read-PortableJson (Join-Path $registration 'binding.json')
     if ($binding -and $binding.portableRoot -ine $Layout.root) { throw 'Disconnect the currently connected portable copy first' }
@@ -252,7 +256,7 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
         if ($plugin.name -cne 'gravity-guardian') { throw 'Refusing to replace another plugin' }
         Copy-PortableVerified $registration (Join-Path $backup 'registration')
     }
-    $restore = if ($previous -and ($binding -or $previous.connected -eq $true)) { $previous } elseif ($oldManifest) { $oldManifest } else { @{ oldSidecar=$hostSettings.sidecars['gravity-guardian/reviewer']; reviewModeChanges=@() } }
+    $restore = if ($previous -and ($binding -or $previous.connected -eq $true)) { $previous } elseif ($oldManifest) { $oldManifest } else { @{ oldSidecar=$hostSettings.sidecars['gravity-guardian/reviewer']; reviewModeChanges=@(); createdUserSettings=$createdUserSettings; createdSidecars=$createdSidecars } }
     $oldSidecar = $hostSettings.sidecars['gravity-guardian/reviewer']
     $modeChanges = @()
     $registrationChanged = $false
@@ -277,9 +281,9 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
             }
         } elseif ($previous) { Stop-PortableService $Layout; Clear-DelegatedProtectedGrants -ConfigRoot $configRoot -DataDirectory $Layout.data }
         if (!(Test-Path -LiteralPath $Layout.config)) {
-            $settings = @{ schemaVersion=2; enableNativeState=$true; enableNativeRouting=$true; enableDetailedLogs=$false; enableNativeAskHandoff=$false; escalateAuthorizedDenials=$true; delegateProtectedPaths=$true; enableDestructiveCommandFuse=$true; unattendedMode=$false }
+            $settings = @{ schemaVersion=2; enableNativeState=$true; enableNativeRouting=$true; enableDetailedLogs=$false; enableNativeAskHandoff=$false; escalateAuthorizedDenials=$true; delegateProtectedPaths=$true; enableDestructiveCommandFuse=$true; unattendedMode=$false; takeoverAntigravity=$true; takeoverOrca=$true }
             if ($legacy) { foreach ($key in $legacy.Keys) { $settings[$key]=$legacy[$key] } }
-            foreach ($key in @('dataDirectory','policyDirectory','guardianPath','guardianPrefixArguments','codexHome','antigravityConfigDirectory','transcriptRoots','nativeStateLogPath','pipeName')) { $settings.Remove($key) }
+            foreach ($key in @('dataDirectory','policyDirectory','guardianPath','guardianPrefixArguments','codexHome','antigravityConfigDirectory','transcriptRoots','transcriptRootPatterns','nativeStateLogPath','pipeName')) { $settings.Remove($key) }
             $settings.schemaVersion=2
             if ($Options.ContainsKey('Proxy')) { $settings.proxy=$Options.Proxy }
             if ($Options.ContainsKey('EnableDetailedLogs')) { $settings.enableDetailedLogs=[bool]$Options.EnableDetailedLogs }
@@ -291,7 +295,11 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
                 Copy-Item -LiteralPath $oldPricing -Destination (Join-Path (Split-Path $Layout.config) 'pricing.json')
             }
             $preferences = if ($oldData) { Read-PortableJson (Join-Path $oldData 'panel-settings.json') } else { $null }
-            if ($preferences) { Write-PortableJson (Join-Path (Split-Path $Layout.config) 'panel-settings.json') @{ autoCheckUpdates=[bool]$preferences.autoCheckUpdates; autoUpdate=[bool]$preferences.autoUpdate } }
+            if ($preferences) {
+                $migratedPanel = @{ autoCheckUpdates=[bool]$preferences.autoCheckUpdates; autoUpdate=[bool]$preferences.autoUpdate }
+                if ($preferences.orcaPath) { $migratedPanel.orcaPath = [string]$preferences.orcaPath }
+                Write-PortableJson (Join-Path (Split-Path $Layout.config) 'panel-settings.json') $migratedPanel
+            }
         } else {
             $settings = Read-PortableJson $Layout.config
             Update-ReviewerSelectionConfig $settings
@@ -301,8 +309,14 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
             storageMode='portable'; connected=$true; portableRoot=$Layout.root; programDirectory=$Layout.app; pluginDirectory=$registration; configRoot=$configRoot; geminiRoot=$GeminiRoot; antigravityPath=$AntigravityPath
             codexHome=$(if ($legacy.codexHome) { $legacy.codexHome } elseif ($previous.codexHome) { $previous.codexHome } elseif ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' })
             oldSidecar=$restore.oldSidecar; reviewModeChanges=@($restore.reviewModeChanges); backupDirectory=$restore.backupDirectory; sidecarId='gravity-guardian/reviewer'; distribution='standalone'; dotnetPath=(Join-Path $Layout.app 'runtime/dotnet.exe')
+            createdUserSettings=[bool]$restore.createdUserSettings; createdSidecars=[bool]$restore.createdSidecars
         }
-        foreach ($key in @('transcriptRoots','nativeStateLogPath')) { if ($legacy -and $legacy[$key]) { $manifest[$key]=$legacy[$key] } elseif ($previous -and $previous[$key]) { $manifest[$key]=$previous[$key] } }
+        foreach ($key in @('transcriptRoots','transcriptRootPatterns')) {
+            if ($legacy -and $legacy.ContainsKey($key) -and $null -ne $legacy[$key]) { $manifest[$key]=@($legacy[$key]) }
+            elseif ($previous -and $previous.ContainsKey($key) -and $null -ne $previous[$key]) { $manifest[$key]=@($previous[$key]) }
+        }
+        if ($legacy -and $legacy['nativeStateLogPath']) { $manifest['nativeStateLogPath']=$legacy['nativeStateLogPath'] }
+        elseif ($previous -and $previous['nativeStateLogPath']) { $manifest['nativeStateLogPath']=$previous['nativeStateLogPath'] }
         Write-PortableJson $Layout.manifest $manifest
         if ($hadRegistration) {
             Get-Process -Name GravityGuardian -ErrorAction SilentlyContinue | Where-Object {
@@ -313,7 +327,7 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
         }
         $registrationChanged=$true
         Write-PortableRegistration $Layout $registration
-        Set-PortableSidecar $configRoot @{ enabled=$true }
+        Set-PortableSidecar $configRoot @{ enabled=$true } -EnsureUserSettings
         if (!$Options.ContainsKey('ReviewMode') -or $Options.ReviewMode -eq 'Codex') {
             $modeChanges = @(Set-CodexReviewMode -ConfigRoot $configRoot -BackupDirectory $backup -PreviousChanges @($restore.reviewModeChanges))
             $manifest.reviewModeChanges=$modeChanges
@@ -343,6 +357,9 @@ function Connect-Portable($Layout, [string]$GeminiRoot, [string]$AntigravityPath
                 Restore-CodexReviewMode -ConfigRoot $configRoot -Changes $journal
             }
             Set-PortableSidecar $configRoot $oldSidecar
+            if ($createdUserSettings -or $createdSidecars) {
+                Remove-CreatedConfigSections -ConfigRoot $configRoot -CreatedUserSettings $createdUserSettings -CreatedSidecars $createdSidecars
+            }
             Assert-PortablePath $registration
             if (Test-Path -LiteralPath $registration) { Remove-Item -LiteralPath $registration -Recurse -Force }
             if ($hadRegistration) { Copy-PortableVerified (Join-Path $backup 'registration') $registration }
@@ -377,6 +394,9 @@ function Disconnect-Portable($Layout, [switch]$PlanOnly) {
     Restore-CodexReviewMode -ConfigRoot $manifest.configRoot -Changes @($manifest.reviewModeChanges)
     $hostSettings = Read-PortableJson (Join-Path $manifest.configRoot 'config.json')
     if ($hostSettings.sidecars -and $hostSettings.sidecars['gravity-guardian/reviewer'].enabled -eq $true) { Set-PortableSidecar $manifest.configRoot $manifest.oldSidecar }
+    if ($manifest.createdUserSettings -or $manifest.createdSidecars) {
+        Remove-CreatedConfigSections -ConfigRoot $manifest.configRoot -CreatedUserSettings ([bool]$manifest.createdUserSettings) -CreatedSidecars ([bool]$manifest.createdSidecars)
+    }
     $manifest.connected=$false
     Write-PortableJson $Layout.manifest $manifest
     Remove-Item -LiteralPath $registration -Recurse -Force

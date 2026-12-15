@@ -34,7 +34,7 @@ public static class ReviewContext
         var step=payload["stepIdx"]?.GetValue<int>()??throw new InvalidDataException("Missing stepIdx");
         if(step<0)throw new InvalidDataException("Invalid stepIdx");
         var path=Json.Text(payload,"transcriptPath")??throw new InvalidDataException("Missing transcriptPath");
-        ValidateTranscriptPath(path,conversation,settings.TranscriptRoots);
+        ValidateTranscriptPath(path,conversation,settings.TranscriptRoots,settings.TranscriptRootPatterns);
         var workspace=payload["workspacePaths"] as JsonArray??throw new InvalidDataException("Missing workspacePaths");
         if(workspace.Count==0||workspace.Any(w=>w is not JsonValue||!w.AsValue().TryGetValue<string>(out var p)||!Path.IsPathFullyQualified(p)))throw new InvalidDataException("Workspace paths must be absolute strings");
         var cwd=Json.Text(args,"Cwd")??Json.Text(args,"cwd")??workspace[0]!.GetValue<string>();
@@ -142,13 +142,8 @@ public static class ReviewContext
         }
         catch(Exception e)when(e is IOException or UnauthorizedAccessException or InvalidDataException){return null;}
     }
-    public static void ValidateTranscriptPath(string path,string conversation,string[] roots)
-    {
-        if(!Path.IsPathFullyQualified(path))throw new InvalidDataException("Transcript path must be absolute");
-        var full=Path.GetFullPath(path);var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
-        if(!roots.SelectMany(root=>new[]{"transcript.jsonl","transcript_full.jsonl"}.Select(name=>Path.GetFullPath(Path.Combine(root,conversation,".system_generated","logs",name)))).Any(p=>string.Equals(p,full,comparison)))throw new InvalidDataException("Transcript path is not owned by this conversation");
-        ValidateComponents(full);
-    }
+    public static void ValidateTranscriptPath(string path,string conversation,string[] roots,string[]? rootPatterns=null) =>
+        ConversationRoots.ValidateTranscriptPath(path,conversation,roots,rootPatterns);
     public static void ValidateComponents(string path)
     {
         for(string? part=Path.GetFullPath(path);part!=null;part=Path.GetDirectoryName(part))if((File.GetAttributes(part)&FileAttributes.ReparsePoint)!=0)throw new InvalidDataException("Evidence path contains a reparse point");

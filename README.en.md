@@ -7,7 +7,7 @@
 
 A Windows tool-approval assistant for Antigravity, powered by built-in Codex Native Guardian.
 
-![Source version](https://img.shields.io/badge/source-0.6.11-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.12-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -19,7 +19,7 @@ A Windows tool-approval assistant for Antigravity, powered by built-in Codex Nat
 
 Gravity Guardian reviews Antigravity tool requests against your instructions and project rules, then returns decisions to Antigravity while keeping its native permission controls. **No separate Codex CLI installation is needed.**
 
-> Matches the **0.6.11 source**. Grab prebuilt releases from [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest). The panel UI and linked docs are currently in 中文.
+> Matches the **0.6.12 source**. Grab prebuilt releases from [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest). The panel UI and linked docs are currently in 中文.
 
 <details>
 <summary>Panel screenshots (中文 UI, sample data)</summary>
@@ -31,6 +31,7 @@ Gravity Guardian reviews Antigravity tool requests against your instructions and
 
 ## What's New
 
+- **Orca support & per-host takeover.** v0.6.12 adds dynamic session transcript roots (`transcriptRootPatterns`), CLI-only `config.json` support without `userSettings`, a collapsible **Apps & Plugins** section with Orca configuration, and independent Antigravity / Orca takeover toggles that selectively bypass disabled hosts. [v0.6.12 release notes](docs/release-0.6.12.md) (中文).
 - **Unattended mode.** v0.6.11 adds an opt-in switch that denies actions requiring human confirmation and tells the agent to continue independent work, preserving the original review reason. [v0.6.11 release notes](docs/release-0.6.11.md) (中文).
 - **Live model & effort switching.** New installs default to `Codex Reviewer` (`codex-auto-review` / `low`). Switch between `Codex Reviewer`, `ChatGPT 6.0 Luna`, or custom models and set reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) in **Preferences**—takes effect on the next review. Upgrades keep saved settings; removing the active custom model restores default.
 - **PWS deletion protection (on by default).** A local C# preflight (`<1 ms`, `0` tokens) blocks cross-shell recursive deletes (including `cmd /c rd`, `rmdir`, `del`, `erase /s`), unresolved dynamic paths, and drive or share roots (including direct `*` / `*.*`) before calling any model, with zero false positives on normal commands. Toggle anytime in **Preferences**.
@@ -84,6 +85,15 @@ Use **Check for Updates** in the panel to download, verify, and apply updates wh
 
 - **Portable:** **Disconnect** removes Antigravity registration and keeps data in the Portable folder. To switch to an installed edition: exit Antigravity, click **Disconnect**, ensure the panel exits, then open the installed edition.
 - **Standalone / Lite:** **Full Uninstall** removes the plugin, startup entry, and all local logs, statistics, settings, caches, and backups. Fully exit Antigravity first.
+
+</details>
+
+<details>
+<summary>Are Orca and CLI-only Antigravity setups supported?</summary>
+
+Yes. Both installed and portable editions enable `%APPDATA%\orca\agy-sessions\*\brain` by default via `transcriptRootPatterns`, and tolerate CLI-only `config.json` files without `userSettings`.
+
+To add custom host patterns in `approval.json` (or `data/installation.json` for Portable), each entry must be an expanded absolute non-UNC path with one complete `*` segment (matching `[A-Za-z0-9_-]{1,128}`) and at least two fixed directory segments before `*`. Conversation ID ownership, fixed transcript filenames, and reparse-point checks remain enforced. Run `scripts\Doctor.ps1` to inspect active patterns and matching session directory counts.
 
 </details>
 

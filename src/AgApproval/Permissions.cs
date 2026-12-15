@@ -9,11 +9,19 @@ public static class PermissionSnapshot
     {
         var config = Path.Combine(settings.AntigravityConfigDirectory, "config.json");
         var raw = ReadConfig(config);
-        var user = raw["userSettings"] as JsonObject ?? throw new InvalidDataException("Unrecognized Antigravity settings schema");
+        bool userSettingsMissing = !raw.ContainsKey("userSettings");
+        var user = userSettingsMissing
+            ? new JsonObject()
+            : raw["userSettings"] as JsonObject ?? throw new InvalidDataException("Unrecognized Antigravity settings schema");
         var global = SelectSettings(user);
         var ownedDelegated = ProtectedPathDelegation.ReadOwnedGrants(settings.DataDirectory);
         global["permissionGrants"] = Grants(user["globalPermissionGrants"], ownedDelegated);
-        var sources = new JsonArray(new JsonObject { ["kind"] = "global_config", ["path"] = config, ["sha256"] = Json.Hash(raw.ToJsonString()) });
+        var sources = new JsonArray(new JsonObject
+        {
+            ["kind"] = userSettingsMissing ? "global_config_without_user_settings" : "global_config",
+            ["path"] = config,
+            ["sha256"] = Json.Hash(raw.ToJsonString())
+        });
         var matches = new JsonArray();
         var projects = Path.Combine(settings.AntigravityConfigDirectory, "projects");
         if (Directory.Exists(projects))
@@ -45,13 +53,16 @@ public static class PermissionSnapshot
             var projectPreset = Json.Text(matches[0]?["settings"],"permissionPreset");
             if (!string.IsNullOrEmpty(projectPreset) && !projectPreset.Contains("INHERIT",StringComparison.Ordinal)) preset=projectPreset;
         }
+        var unknowns = new JsonArray("in-memory per-turn grants and caches", "actual operating-system sandbox availability", "final native permission-engine outcome", "scope changes internal to a tool after this hook");
+        if (userSettingsMissing)
+            unknowns.Add("global userSettings section absent from Antigravity config.json");
         return new JsonObject {
             ["snapshot_version"] = "1.0", ["sources"] = sources, ["global_settings"] = global,
             ["matching_projects"] = matches, ["configured_permission_preset"] = preset,
             ["mounted_workspace_paths"] = workspaces.DeepClone(),
             ["coverage"] = "persisted_configuration_and_hook_request",
             ["runtime_effective_scope_complete"] = false,
-            ["unknowns"] = new JsonArray("in-memory per-turn grants and caches", "actual operating-system sandbox availability", "final native permission-engine outcome", "scope changes internal to a tool after this hook"),
+            ["unknowns"] = unknowns,
             ["precedence"] = "Antigravity explicit Deny > Ask > Allow; project preset may override global. These are observed settings, not proof of runtime access. Only the native engine grants access. Read the exact requested scope in the proposed tool call arguments."
         };
     }

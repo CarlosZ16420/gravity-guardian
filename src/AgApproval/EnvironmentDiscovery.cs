@@ -15,6 +15,7 @@ public sealed record EnvironmentDetectionReport(
     bool PluginInstalled,
     string PluginDirectory)
 {
+    public AntigravityDetection? Orca { get; init; }
     public JsonObject? NativeAuth { get; init; }
 }
 
@@ -25,7 +26,8 @@ public static class EnvironmentDiscovery
         string? geminiRoot = null,
         string? dataDirectory = null,
         bool skipLoginCheck = false,
-        string? approvalConfig = null)
+        string? approvalConfig = null,
+        string? configuredOrcaPath = null)
     {
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var resolvedGemini = string.IsNullOrWhiteSpace(geminiRoot)
@@ -36,6 +38,7 @@ public static class EnvironmentDiscovery
                          File.Exists(Path.Combine(pluginDir, "approval.json"));
 
         var ag = DetectAntigravity(configuredAntigravityPath);
+        var orca = DetectOrca(configuredOrcaPath);
         var defaultConfig = StorageLayout.DefaultConfigPath();
         var configPath = approvalConfig ?? (StorageLayout.FromConfig(defaultConfig) != null ? defaultConfig : Path.Combine(pluginDir, "approval.json"));
         var portable = StorageLayout.FromConfig(configPath);
@@ -71,7 +74,7 @@ public static class EnvironmentDiscovery
         }
         var nativeAuth = skipLoginCheck ? null
             : ProbeNativeAuth(executable, codexHome, Path.Combine(resolvedData, "guardian-workspace"));
-        return new EnvironmentDetectionReport(ag, resolvedGemini, resolvedData, installed, pluginDir) { NativeAuth = nativeAuth };
+        return new EnvironmentDetectionReport(ag, resolvedGemini, resolvedData, installed, pluginDir) { Orca = orca, NativeAuth = nativeAuth };
     }
 
     private static JsonObject ProbeNativeAuth(string executable, string codexHome, string workspace)
@@ -184,6 +187,137 @@ public static class EnvironmentDiscovery
                     {
                         var cleaned = icon.Split(',')[0].Trim().Trim('"');
                         if (cleaned.EndsWith("Antigravity.exe", StringComparison.OrdinalIgnoreCase) && File.Exists(cleaned))
+                            return cleaned;
+                    }
+                }
+            }
+            catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
+        }
+        return null;
+    }
+
+    public static AntigravityDetection DetectOrca(string? configuredPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPath) && File.Exists(configuredPath))
+        {
+            var full = Path.GetFullPath(configuredPath);
+            return new AntigravityDetection(true, full, ReadFileVersion(full), "configured");
+        }
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+        var candidates = new List<(string Path, string Source)>
+        {
+            (Path.Combine(localAppData, "Programs", "Orca", "Orca.exe"), "local_appdata"),
+            (Path.Combine(localAppData, "Programs", "orca", "Orca.exe"), "local_appdata"),
+            (Path.Combine(programFiles, "Orca", "Orca.exe"), "program_files"),
+            (Path.Combine(programFilesX86, "Orca", "Orca.exe"), "program_files_x86")
+        };
+
+        foreach (var (candidate, source) in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
+            {
+                var full = Path.GetFullPath(candidate);
+                return new AntigravityDetection(true, full, ReadFileVersion(full), source);
+            }
+        }
+
+        try
+        {
+            foreach (var proc in Process.GetProcessesByName("Orca"))
+            {
+                using (proc)
+                {
+                    try
+                    {
+                        var path = proc.MainModule?.FileName;
+                        if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                            return new AntigravityDetection(true, Path.GetFullPath(path), ReadFileVersion(path), "running_process");
+                    }
+                    catch (Exception e) when (e is Win32Exception or InvalidOperationException) { }
+                }
+            }
+        }
+        catch (Exception e) when (e is Win32Exception or InvalidOperationException) { }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var fromRegistry = ProbeUninstallRegistryForOrca();
+            if (!string.IsNullOrWhiteSpace(fromRegistry) && File.Exists(fromRegistry))
+                return new AntigravityDetection(true, Path.GetFullPath(fromRegistry), ReadFileVersion(fromRegistry), "windows_registry");
+        }
+
+        try
+        {
+            var pathEnv = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrWhiteSpace(pathEnv))
+            {
+                foreach (var entry in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var dir = entry.Trim().Trim('"');
+                    if (string.IsNullOrWhiteSpace(dir)) continue;
+                    string cliCandidate;
+                    try { cliCandidate = Path.Combine(dir, "orca.exe"); }
+                    catch (ArgumentException) { continue; }
+                    if (!File.Exists(cliCandidate)) continue;
+                    try
+                    {
+                        var guiSibling = Path.GetFullPath(Path.Combine(dir, "..", "..", "Orca.exe"));
+                        if (File.Exists(guiSibling))
+                            return new AntigravityDetection(true, guiSibling, ReadFileVersion(guiSibling), "path");
+                        var fullCli = Path.GetFullPath(cliCandidate);
+                        return new AntigravityDetection(true, fullCli, ReadFileVersion(fullCli), "path");
+                    }
+                    catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { }
+                }
+            }
+        }
+        catch (Exception e) when (e is System.Security.SecurityException or ArgumentException) { }
+
+        return new AntigravityDetection(false, "", null, "not_found");
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string? ProbeUninstallRegistryForOrca()
+    {
+        var hives = new[]
+        {
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.LocalMachine, @"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.LocalMachine, @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")
+        };
+
+        foreach (var (hive, subKeyPath) in hives)
+        {
+            try
+            {
+                using var rootKey = hive.OpenSubKey(subKeyPath);
+                if (rootKey == null) continue;
+                foreach (var name in rootKey.GetSubKeyNames())
+                {
+                    using var sub = rootKey.OpenSubKey(name);
+                    if (sub == null) continue;
+                    var displayName = sub.GetValue("DisplayName") as string;
+                    if (string.IsNullOrWhiteSpace(displayName))
+                        continue;
+                    var trimmed = displayName.Trim();
+                    if (!trimmed.Equals("Orca", StringComparison.OrdinalIgnoreCase) &&
+                        !trimmed.StartsWith("Orca ", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (sub.GetValue("InstallLocation") is string installLoc && !string.IsNullOrWhiteSpace(installLoc))
+                    {
+                        var exe = Path.Combine(installLoc.Trim('"'), "Orca.exe");
+                        if (File.Exists(exe)) return exe;
+                    }
+                    if (sub.GetValue("DisplayIcon") is string icon && !string.IsNullOrWhiteSpace(icon))
+                    {
+                        var cleaned = icon.Split(',')[0].Trim().Trim('"');
+                        if (string.Equals(Path.GetFileName(cleaned), "Orca.exe", StringComparison.OrdinalIgnoreCase) &&
+                            File.Exists(cleaned))
                             return cleaned;
                     }
                 }

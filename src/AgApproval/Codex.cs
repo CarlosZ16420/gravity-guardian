@@ -288,7 +288,7 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
         if(Json.Text(payload,"conversationId") is not string conversation||!Guid.TryParse(conversation,out _))return null;
         if((payload["stepIdx"]?.GetValue<int>()??-1)<0)return null;
         if(Json.Text(payload,"transcriptPath") is not string transcriptPath)return null;
-        ReviewContext.ValidateTranscriptPath(transcriptPath,conversation,settings.TranscriptRoots);
+        ReviewContext.ValidateTranscriptPath(transcriptPath,conversation,settings.TranscriptRoots,settings.TranscriptRootPatterns);
         if(payload["workspacePaths"] is not JsonArray workspace||workspace.Count==0||
             workspace.Any(w=>w is not JsonValue||!w.AsValue().TryGetValue<string>(out var p)||!Path.IsPathFullyQualified(p)))return null;
         var cwd=Json.Text(args,"Cwd")??Json.Text(args,"cwd")??workspace[0]!.GetValue<string>();

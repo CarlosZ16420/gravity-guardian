@@ -51,6 +51,7 @@ public sealed class Settings
     public string CodexHome { get; set; } = "";
     public string AntigravityConfigDirectory { get; set; } = "";
     public string[] TranscriptRoots { get; set; } = [];
+    public string[] TranscriptRootPatterns { get; set; } = [];
     public int ReviewTimeoutSeconds { get; set; } = 90;
     public int HookTimeoutSeconds { get; set; } = 100;
     public int MaxInputBytes { get; set; } = 1048576;
@@ -67,6 +68,10 @@ public sealed class Settings
     public bool EnableDestructiveCommandFuse { get => enableDestructiveCommandFuse; set => enableDestructiveCommandFuse = value; }
     private volatile bool unattendedMode;
     public bool UnattendedMode { get => unattendedMode; set => unattendedMode = value; }
+    private volatile bool takeoverAntigravity = true;
+    public bool TakeoverAntigravity { get => takeoverAntigravity; set => takeoverAntigravity = value; }
+    private volatile bool takeoverOrca = true;
+    public bool TakeoverOrca { get => takeoverOrca; set => takeoverOrca = value; }
     internal object PublicationLock { get; } = new();
     internal List<Task> PendingReviewPublications { get; } = [];
     public string NativeStateLogPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"Antigravity","logs","main.log");
@@ -119,8 +124,13 @@ public sealed class Settings
             throw new InvalidDataException("Invalid resource limits");
         if(MaxLogSegmentBytes is < 65536 or > 67108864)
             throw new InvalidDataException("Invalid log segment size limit");
-        if (TranscriptRoots.Length == 0 || TranscriptRoots.Any(p => !Path.IsPathFullyQualified(p)))
+        TranscriptRoots ??= [];
+        TranscriptRootPatterns ??= [];
+        if (TranscriptRoots.Any(p => string.IsNullOrWhiteSpace(p) || !Path.IsPathFullyQualified(p)))
             throw new InvalidDataException("Transcript roots must be explicit absolute paths");
+        ConversationRoots.ValidatePatterns(TranscriptRootPatterns);
+        if (TranscriptRoots.Length == 0 && TranscriptRootPatterns.Length == 0)
+            throw new InvalidDataException("At least one transcript root or transcript root pattern is required");
         if (string.IsNullOrEmpty(PipeName))
         {
             var owner = OperatingSystem.IsWindows() ? WindowsIdentity.GetCurrent().User!.Value : Environment.UserName;
@@ -134,6 +144,13 @@ public sealed class Settings
         : throw new InvalidDataException("Data directory must be an absolute path");
 
     internal bool IsTakeoverEnabled() => !File.Exists(TakeoverPausePath);
+
+    internal bool IsHostTakeoverEnabled(HostKind host) => host switch
+    {
+        HostKind.Antigravity => TakeoverAntigravity,
+        HostKind.Orca => TakeoverOrca,
+        _ => TakeoverAntigravity || TakeoverOrca
+    };
 
     internal void SetTakeoverEnabled(bool enabled)
     {

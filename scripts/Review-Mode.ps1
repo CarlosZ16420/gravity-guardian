@@ -45,6 +45,50 @@ function Get-RelativePathCompat([Parameter(Mandatory)][string]$BasePath,[Paramet
     return $full.Substring($prefix.Length)
 }
 
+function Get-DefaultTranscriptRootPatterns {
+    if ([string]::IsNullOrWhiteSpace($env:APPDATA)) { return @() }
+    return @([IO.Path]::Combine([string[]]@($env:APPDATA, 'orca', 'agy-sessions', '*', 'brain')))
+}
+
+function Assert-ValidAntigravityConfigDocument($Document, [string]$Message = 'Unknown Antigravity settings layout') {
+    if ($Document -isnot [Collections.IDictionary]) { throw $Message }
+    if ($Document.Contains('userSettings') -and $Document['userSettings'] -isnot [Collections.IDictionary]) { throw $Message }
+    if ($Document.Contains('sidecars') -and $Document['sidecars'] -isnot [Collections.IDictionary]) { throw $Message }
+}
+
+function Remove-CreatedConfigSections([string]$ConfigRoot, [bool]$CreatedUserSettings, [bool]$CreatedSidecars) {
+    if ((!$CreatedUserSettings -and !$CreatedSidecars) -or [string]::IsNullOrWhiteSpace($ConfigRoot)) { return }
+    $path = Join-Path ([IO.Path]::GetFullPath($ConfigRoot)) 'config.json'
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    Assert-CodexModePath $ConfigRoot $path
+    $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    $document = Get-Content -Encoding UTF8 -LiteralPath $path -Raw | ConvertFrom-JsonHashtable
+    if ($document -isnot [Collections.IDictionary]) { return }
+    $changed = $false
+    if ($CreatedUserSettings -and $document.Contains('userSettings') -and $document['userSettings'] -is [Collections.IDictionary] -and $document['userSettings'].Count -eq 0) {
+        $document.Remove('userSettings')
+        $changed = $true
+    }
+    if ($CreatedSidecars -and $document.Contains('sidecars') -and $document['sidecars'] -is [Collections.IDictionary] -and $document['sidecars'].Count -eq 0) {
+        $document.Remove('sidecars')
+        $changed = $true
+    }
+    if (!$changed) { return }
+    $temporary = $path + '.gravity-guardian.tmp'
+    if ((Test-Path -LiteralPath $temporary) -and ((Get-Item -LiteralPath $temporary -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Configuration temporary file is a reparse point'
+    }
+    try {
+        $document | ConvertTo-Json -Depth 100 | Set-Utf8NoBom -LiteralPath $temporary -Encoding utf8
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) {
+            throw 'Antigravity configuration changed while removing temporary sections'
+        }
+        Move-Item -LiteralPath $temporary -Destination $path -Force
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Get-CodexNativeSettings {
     @{
         permissionPreset='AGENT_PERMISSION_PRESET_DEFAULT'
@@ -107,6 +151,10 @@ function Set-CodexReviewMode([string]$ConfigRoot,[string]$BackupDirectory,[objec
         Assert-CodexModePath $ConfigRoot $taskPath
         $taskHash=(Get-FileHash -LiteralPath $taskPath -Algorithm SHA256).Hash
         $taskDocument=Get-Content -Encoding UTF8 -LiteralPath $taskPath -Raw|ConvertFrom-JsonHashtable
+        if($taskCandidate.global){
+            Assert-ValidAntigravityConfigDocument $taskDocument
+            if(!$taskDocument.ContainsKey('userSettings')){$taskDocument['userSettings']=@{}}
+        }
         $taskSection=$taskDocument[$taskCandidate.section]
         if($null -eq $taskSection){
             if($taskCandidate.global){throw 'Missing native userSettings'}
@@ -203,6 +251,8 @@ function Update-ApprovalReviewerConfig {
         escalateAuthorizedDenials = $true
         delegateProtectedPaths = $true
         enableDestructiveCommandFuse = $true
+        takeoverAntigravity = $true
+        takeoverOrca = $true
         maxNativeHistoryBytes = 8388608
         enableDetailedLogs = $false
         maxLogSegmentBytes = 16777216
@@ -215,6 +265,9 @@ function Update-ApprovalReviewerConfig {
     }
     $Config['policyDirectory'] = Join-Path $PluginDirectory 'policy/effective-codex'
     $Config['guardianPath'] = Join-Path $PluginDirectory 'native/ag-guardian-host.exe'
+    if (!$Config.Contains('transcriptRootPatterns') -or $null -eq $Config['transcriptRootPatterns']) {
+        $Config['transcriptRootPatterns'] = @(Get-DefaultTranscriptRootPatterns)
+    }
 }
 function Get-ApprovalDistribution([string]$Bundle) {
     $metadata = Join-Path $Bundle 'distribution.json'
@@ -313,6 +366,9 @@ function Clear-DelegatedProtectedGrants([string]$ConfigRoot, [string]$DataDirect
     $ledgerPath = Join-Path $DataDirectory 'delegated-grants.json'
     $lockPath = Join-Path $DataDirectory 'delegated-grants.lock'
     $owned = @()
+    $createdAllow = $false
+    $createdGlobalPermissionGrants = $false
+    $createdUserSettings = $false
     if (Test-Path -LiteralPath $ledgerPath -PathType Leaf) {
         if ((Get-Item -LiteralPath $ledgerPath).Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw 'Delegated grants ledger is a reparse point'
@@ -321,18 +377,42 @@ function Clear-DelegatedProtectedGrants([string]$ConfigRoot, [string]$DataDirect
         if ($ledger.ownedGrants) {
             $owned = @($ledger.ownedGrants | ForEach-Object { [string]$_ } | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
         }
+        if ($ledger.createdAllow) { $createdAllow = [bool]$ledger.createdAllow }
+        if ($ledger.createdGlobalPermissionGrants) { $createdGlobalPermissionGrants = [bool]$ledger.createdGlobalPermissionGrants }
+        if ($ledger.createdUserSettings) { $createdUserSettings = [bool]$ledger.createdUserSettings }
     }
-    if ($owned.Count -gt 0 -and ![string]::IsNullOrWhiteSpace($ConfigRoot)) {
+    if (($owned.Count -gt 0 -or $createdAllow -or $createdGlobalPermissionGrants -or $createdUserSettings) -and ![string]::IsNullOrWhiteSpace($ConfigRoot)) {
         $configPath = Join-Path $ConfigRoot 'config.json'
         if (Test-Path -LiteralPath $configPath -PathType Leaf) {
             Assert-CodexModePath $ConfigRoot $configPath
             $configHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
             $document = Get-Content -Encoding UTF8 -LiteralPath $configPath -Raw | ConvertFrom-JsonHashtable
-            $allow = $document.userSettings.globalPermissionGrants.allow
-            if ($null -ne $allow) {
-                $filtered = @($allow | Where-Object { $owned -cnotcontains [string]$_ })
-                if ($filtered.Count -ne @($allow).Count) {
-                    $document.userSettings.globalPermissionGrants.allow = @($filtered)
+            if ($document -is [Collections.IDictionary] -and $document.ContainsKey('userSettings') -and $document['userSettings'] -is [Collections.IDictionary]) {
+                $userSettings = $document['userSettings']
+                $changed = $false
+                if ($userSettings.ContainsKey('globalPermissionGrants') -and $userSettings['globalPermissionGrants'] -is [Collections.IDictionary]) {
+                    $globalGrants = $userSettings['globalPermissionGrants']
+                    if ($globalGrants.ContainsKey('allow') -and $null -ne $globalGrants['allow']) {
+                        $allow = @($globalGrants['allow'])
+                        $filtered = @($allow | Where-Object { $owned -cnotcontains [string]$_ })
+                        if ($filtered.Count -eq 0 -and $createdAllow) {
+                            $globalGrants.Remove('allow')
+                            $changed = $true
+                        } elseif ($filtered.Count -ne $allow.Count) {
+                            $globalGrants['allow'] = @($filtered)
+                            $changed = $true
+                        }
+                    }
+                    if ($globalGrants.Count -eq 0 -and $createdGlobalPermissionGrants) {
+                        $userSettings.Remove('globalPermissionGrants')
+                        $changed = $true
+                    }
+                }
+                if ($userSettings.Count -eq 0 -and $createdUserSettings) {
+                    $document.Remove('userSettings')
+                    $changed = $true
+                }
+                if ($changed) {
                     $temp = $configPath + '.codex-delegation.tmp'
                     $document | ConvertTo-Json -Depth 100 | Set-Utf8NoBom -LiteralPath $temp -Encoding utf8
                     if ((Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ne $configHash) {

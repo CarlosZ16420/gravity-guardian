@@ -49,6 +49,11 @@ internal sealed record StorageLayout(string Root)
             Path.Combine(gemini, "antigravity-cli", "brain"), Path.Combine(gemini, "antigravity-ide", "brain")];
         if (installation?["transcriptRoots"] is JsonArray roots)
             settings.TranscriptRoots = roots.Select(p => p!.GetValue<string>()).ToArray();
+        settings.TranscriptRootPatterns = ConversationRoots.DefaultPatterns();
+        if (installation?["transcriptRootPatterns"] is JsonArray patterns)
+            settings.TranscriptRootPatterns = patterns.Select(p => p is JsonValue v && v.TryGetValue<string>(out var s)
+                ? s
+                : throw new InvalidDataException("Invalid transcript root pattern entry")).ToArray();
         settings.NativeStateLogPath = Json.Text(installation, "nativeStateLogPath")
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Antigravity", "logs", "main.log");
     }

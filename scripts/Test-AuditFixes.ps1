@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Review-Mode.ps1')
@@ -238,5 +238,41 @@ try {
     [IO.File]::WriteAllText($systemRuntime,"@echo off`r`necho {`"status`":`"unknown`"}`r`nexit /b 0`r`n")
     try {Stop-PortableService @{app=$lite;config=(Join-Path $lite 'approval.json');data=(Join-Path $lite 'data')};throw 'Expected unknown status abort'}catch{if($_.Exception.Message -notlike '*Unknown approval service state*'){throw}}
     Write-Host 'PASS F08 Lite helper uses system runtime, requests stop, waits for exit and aborts on unknown state'
+
+    # CLI-only config.json rollback for Install.ps1 and Connect-Portable must remove created empty userSettings and sidecars.
+    $f=New-AuditFixture 'cli-only-install-rollback'
+    Write-PortableJson $f.config @{plugins=@{demo=@{enabled=$true}};theme='light'}
+    $env:AG_AUDIT_FAILURE='throw'
+    try {Invoke-AuditInstall $f;throw 'Expected injected CLI install failure'}catch{if($_.Exception.Message -notlike '*audit injected*'){throw}}
+    $env:AG_AUDIT_FAILURE=''
+    $cliAfterInstallFail=Read-PortableJson $f.config
+    Check-Audit (!$cliAfterInstallFail.ContainsKey('userSettings') -and !$cliAfterInstallFail.ContainsKey('sidecars') -and $cliAfterInstallFail.plugins.demo.enabled -and $cliAfterInstallFail.theme -eq 'later-user-edit') 'CLI-only install rollback left empty userSettings/sidecars or lost user keys'
+
+    & {
+        $f=New-AuditFixture 'cli-only-portable-rollback'
+        Write-PortableJson $f.config @{plugins=@{demo=@{enabled=$true}};theme='light'}
+        $portableRoot=Join-Path $f.root 'portable'
+        $portableApp=Join-Path $portableRoot 'app'
+        New-Item -ItemType Directory -Path $portableRoot -Force|Out-Null
+        Copy-Item -LiteralPath $f.bundle -Destination $portableApp -Recurse
+        Write-PortableJson (Join-Path $portableApp 'native/SOURCE.json') @{binarySha256=(Get-FileHash -LiteralPath (Join-Path $portableApp 'native/ag-guardian-host.exe')).Hash}
+        $layout=@{root=$portableRoot;app=$portableApp;data=(Join-Path $portableRoot 'data');config=(Join-Path $portableRoot 'config/approval.json');manifest=(Join-Path $portableRoot 'data/installation.json')}
+        $faultedHelper=Join-Path $auditScripts 'Portable-CliFaulted.ps1'
+        $injection=@'
+        $changed=Read-PortableJson (Join-Path $configRoot 'config.json')
+        $changed.theme='edit-after-connection-started'
+        Write-PortableJson (Join-Path $configRoot 'config.json') $changed
+        throw 'audit cli portable failure after mode commit'
+'@
+        $helperSource=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Portable.ps1'))
+        [IO.File]::WriteAllText($faultedHelper,$helperSource.Replace('        if (!$Options.NoStart) {',$injection+"`n"+'        if (!$Options.NoStart) {'))
+        . $faultedHelper
+        function Stop-PortableService($Layout) {}
+        function Invoke-PortableCore($Layout,$Command) {}
+        try {Connect-Portable $layout $f.gemini $env:ComSpec @{NoStart=$true}|Out-Null;throw 'Expected CLI portable rollback failure'}catch{if($_.Exception.Message -notlike '*audit cli portable failure*'){throw}}
+        $cliAfterPortableFail=Read-PortableJson $f.config
+        Check-Audit (!$cliAfterPortableFail.ContainsKey('userSettings') -and !$cliAfterPortableFail.ContainsKey('sidecars') -and $cliAfterPortableFail.plugins.demo.enabled -and $cliAfterPortableFail.theme -eq 'edit-after-connection-started') 'CLI-only portable rollback left empty userSettings/sidecars or lost user keys'
+    }
+    Write-Host 'PASS CLI-only install and portable connection rollbacks remove created empty userSettings and sidecars'
 } finally {$env:AG_AUDIT_FAILURE=$auditPriorFailure;$env:AG_AUDIT_READY=$auditPriorReady}
 Write-Host ('Audit regression evidence: '+$auditScratch)

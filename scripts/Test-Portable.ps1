@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([string]$PackageZip = '')
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Review-Mode.ps1')
@@ -46,6 +46,10 @@ try {
 
     # Use the installed workflow as migration input, with no real login or model invocation.
     & (Join-Path $PSScriptRoot 'Install.ps1') -GeminiRoot $taskGemini -DataDirectory $taskLegacyData -AntigravityPath $env:ComSpec -NoStart | Out-Null
+    $taskLegacyPattern = Join-Path $taskFixture 'legacy-orca/*/brain'
+    $taskLegacyApproval = Read-PortableJson (Join-Path $taskRegistration 'approval.json')
+    $taskLegacyApproval.transcriptRootPatterns = @($taskLegacyPattern)
+    Write-PortableJson (Join-Path $taskRegistration 'approval.json') $taskLegacyApproval
     $sourceLog=Join-Path $taskLegacyData 'logs/2026-11-01.000.jsonl'
     New-Item -ItemType Directory -Path (Split-Path $sourceLog) -Force | Out-Null
     '{"at":"2026-11-01T00:00:00Z","event":"session_start","conversationId":"portable-migration"}' | Set-Utf8NoBom -LiteralPath $sourceLog
@@ -69,7 +73,9 @@ try {
     if (Test-Path -LiteralPath (Join-Path $taskRegistration 'runtime')) { throw 'Portable registration copied program files' }
     if (Test-Path -LiteralPath (Join-Path $taskRegistration 'approval.json')) { throw 'Portable registration copied user settings' }
     $settings=Read-PortableJson $taskLayout.config
-    if ($settings.schemaVersion -ne 2 -or $settings.ContainsKey('dataDirectory') -or $settings.ContainsKey('policyDirectory')) { throw 'Portable configuration stores internal paths' }
+    if ($settings.schemaVersion -ne 2 -or $settings.ContainsKey('dataDirectory') -or $settings.ContainsKey('policyDirectory') -or $settings.ContainsKey('transcriptRootPatterns')) { throw 'Portable configuration stores internal or host-specific paths' }
+    $manifestAfterConnect=Read-PortableJson $taskLayout.manifest
+    if (@($manifestAfterConnect.transcriptRootPatterns).Count -ne 1 -or $manifestAfterConnect.transcriptRootPatterns[0] -cne $taskLegacyPattern) { throw 'Portable migration did not retain legacy transcriptRootPatterns in installation manifest' }
     if ((Read-PortableJson (Join-Path (Split-Path $taskLayout.config) 'pricing.json')).multiplier -ne 1.25) { throw 'Custom price was not migrated' }
     $status=Invoke-PortableCore $taskLayout 'status' | ConvertFrom-Json
     if ($status.storageMode -cne 'portable' -or $status.portableRoot -ine $taskPortableRoot) { throw 'Portable service identity mismatch' }
@@ -117,6 +123,32 @@ try {
     $restoredAgain=Read-PortableJson (Join-Path $taskHostConfig 'config.json')
     if ($LASTEXITCODE -ne 0 -or $restoredAgain.userSettings.permissionPreset -cne 'AGENT_PERMISSION_PRESET_DEFAULT' -or $restoredAgain.userSettings.enableTerminalSandbox -ne $false -or $restoredAgain.sidecars['gravity-guardian/reviewer'].note -cne 'user-choice') { throw 'Reconnect reused stale restore settings' }
     Write-Host 'PASS reconnect retains the latest user settings'
+
+    # CLI-only config.json (no userSettings, no sidecars) portable connect + disconnect.
+    $taskCliPortableRoot = Join-Path $taskFixture 'cli-portable'
+    Copy-PortableVerified (Join-Path $taskPortableRoot 'app') (Join-Path $taskCliPortableRoot 'app')
+    Copy-Item -LiteralPath (Join-Path $taskPortableRoot 'GravityGuardian.exe') -Destination (Join-Path $taskCliPortableRoot 'GravityGuardian.exe')
+    Copy-Item -LiteralPath (Join-Path $taskPortableRoot 'portable.json') -Destination (Join-Path $taskCliPortableRoot 'portable.json')
+    Copy-Item -LiteralPath (Join-Path $taskPortableRoot 'README.md') -Destination (Join-Path $taskCliPortableRoot 'README.md')
+    $taskCliLayout = Get-PortableLayout $taskCliPortableRoot
+    $taskCliInstall = Join-Path $taskCliLayout.app 'scripts/Install.ps1'
+    $taskCliGemini = Join-Path $taskFixture 'cli-gemini'
+    $taskCliHostConfig = Join-Path $taskCliGemini 'config'
+    New-Item -ItemType Directory -Path $taskCliHostConfig -Force | Out-Null
+    Write-PortableJson (Join-Path $taskCliHostConfig 'config.json') @{ plugins = @{ demo = @{ enabled = $true } } }
+    & $taskWindowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $taskCliInstall -GeminiRoot $taskCliGemini -AntigravityPath $env:ComSpec -NoStart | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'CLI-only portable connect failed' }
+    $cliConnected = Read-PortableJson (Join-Path $taskCliHostConfig 'config.json')
+    if ($cliConnected.userSettings.permissionPreset -cne 'AGENT_PERMISSION_PRESET_DEFAULT' -or !$cliConnected.sidecars.'gravity-guardian/reviewer'.enabled) {
+        throw 'CLI-only portable connect did not populate userSettings or sidecar'
+    }
+    & $taskWindowsPowerShell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $taskCliLayout.app 'scripts/Uninstall.ps1') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'CLI-only portable disconnect failed' }
+    $cliDisconnected = Read-PortableJson (Join-Path $taskCliHostConfig 'config.json')
+    if ($cliDisconnected.ContainsKey('userSettings') -or $cliDisconnected.ContainsKey('sidecars') -or !$cliDisconnected.plugins.demo.enabled) {
+        throw 'CLI-only portable disconnect left empty userSettings/sidecars or lost plugins'
+    }
+    Write-Host 'PASS CLI-only portable connect and disconnect restore original config cleanly'
 } finally {
     if ($taskLayout -and (Test-Path -LiteralPath $taskLayout.config)) {
         try { Stop-PortableService $taskLayout } catch {}

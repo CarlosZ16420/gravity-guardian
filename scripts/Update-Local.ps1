@@ -18,6 +18,7 @@ param(
     [string]$GeminiRoot = '',
     [string]$DataDirectory = '',
     [string]$AntigravityPath = '',
+    [string]$OrcaPath = '',
     [string]$Proxy = '',
     [ValidateSet('Codex','Preserve')]
     [string]$ReviewMode = 'Codex',
@@ -515,7 +516,7 @@ try {
     if (!$BuildOnly) {
         $swInstall = [Diagnostics.Stopwatch]::StartNew()
         $installParams = @{}
-        foreach ($passParam in @('GeminiRoot', 'DataDirectory', 'AntigravityPath', 'Proxy', 'ReviewMode', 'ReviewRouting', 'EnableDetailedLogs', 'NoStart', 'UseVerifiedCopyCommit')) {
+        foreach ($passParam in @('GeminiRoot', 'DataDirectory', 'AntigravityPath', 'OrcaPath', 'Proxy', 'ReviewMode', 'ReviewRouting', 'EnableDetailedLogs', 'NoStart', 'UseVerifiedCopyCommit')) {
             if ($PSBoundParameters.ContainsKey($passParam)) {
                 $installParams[$passParam] = $PSBoundParameters[$passParam]
             }

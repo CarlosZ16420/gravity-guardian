@@ -7,7 +7,7 @@
 
 Windows 上的 Antigravity 工具审批助手，内置 Codex Native Guardian。
 
-![Source version](https://img.shields.io/badge/source-0.6.11-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.12-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -21,10 +21,11 @@ Antigravity 发起工具请求后，Guardian 结合你的指令与项目规则�
 
 [![审批总览：接管开关、用量、缓存命中率和估算费用，数据为演示值](assets/readme/panel-showcase.zh-CN.png)](assets/readme/panel-showcase.zh-CN.png)
 
-> 对应 **0.6.11 源码**，界面截图为演示数据。安装包以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准。
+> 对应 **0.6.12 源码**，界面截图为演示数据。安装包以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准。
 
 ## 本次更新
 
+- **Orca 兼容与分宿主接管控制**。0.6.12 支持 Orca 与 Antigravity CLI 动态会话目录（`transcriptRootPatterns`）及无 `userSettings` 的 CLI 配置；面板「应用与插件」改为默认折叠展开样式并新增 Orca 配置，可分别开关 Antigravity 与 Orca 接管状态，兼容单宿主或双宿主共存。[0.6.12 发布说明](docs/release-0.6.12.md)
 - **无人值守模式**。0.6.11 新增默认关闭的无人值守开关：需要人工确认的操作自动拒绝，提示模型继续其他独立工作，保留原始审核原因。[0.6.11 发布说明](docs/release-0.6.11.md)
 - **审核模型与思考强度即时切换**：新配置默认 `Codex Reviewer`（`codex-auto-review / low`）。在「偏好设置」可选择 `Codex Reviewer`、`ChatGPT 6.0 Luna` 或自定义模型，并调整 `low / medium / high / xhigh / max` 思考强度，下一次审核生效；升级保留已有设置，删除当前自定义模型会恢复默认。
 - **PWS 误删保护（默认开启）**：纯 C# 本地预检（`<1 ms`、0 Token、不调用模型），在模型审核前拦截跨 Shell 递归删除（含 CMD `rd`、`rmdir`、`del`、`erase /s` 及紧贴写法）、未展开动态路径递归删除、盘符 / 共享根目录及其直属 `* / *.*` 目标，正常命令零误伤。开关位于「偏好设置 → PWS误删保护」。
@@ -83,6 +84,15 @@ Antigravity 发起工具请求后，Guardian 结合你的指令与项目规则�
 
 - **Portable**：点击「断开连接」移除 Antigravity 登记并保留本文件夹数据。切换到安装版前，先退出 Antigravity → 点击「断开连接」→ 确认面板退出 → 再打开安装版。
 - **Standalone / Lite**：点击「完整卸载」移除插件与开机启动，并永久删除本地日志、统计、设置、缓存和备份。操作前请先完全退出 Antigravity。
+
+</details>
+
+<details>
+<summary>支持 Orca 或纯 Antigravity CLI 环境吗？</summary>
+
+支持。安装版与免安装版均默认启用 `%APPDATA%\orca\agy-sessions\*\brain` 动态会话根目录模式，并兼容缺少 `userSettings` 的纯 CLI `config.json`。
+
+如需在 `approval.json` 的 `transcriptRootPatterns`（或免安装版 `data/installation.json`）中为其他宿主添加模式，需满足：已展开环境变量的绝对非 UNC 路径、仅含一个作为完整路径段的 `*`（匹配 `[A-Za-z0-9_-]{1,128}`）、`*` 前至少两级固定目录。对话 ID 归属、固定 transcript 文件名与防重解析点校验均保持不变。可使用 `scripts\Doctor.ps1` 查看生效模式及当前匹配的会话目录数量。
 
 </details>
 

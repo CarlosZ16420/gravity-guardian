@@ -82,16 +82,27 @@ public static class ProtectedPathDelegation
         return ProtectedPathCatalog.Builtin;
     }
 
-    public static HashSet<string> ReadOwnedGrants(string dataDirectory)
+    private sealed record LedgerState(
+        HashSet<string> Owned,
+        bool CreatedUserSettings,
+        bool CreatedGlobalPermissionGrants,
+        bool CreatedAllow);
+
+    public static HashSet<string> ReadOwnedGrants(string dataDirectory) => ReadLedgerState(dataDirectory).Owned;
+
+    private static LedgerState ReadLedgerState(string dataDirectory)
     {
         var result = new HashSet<string>(StringComparer.Ordinal);
+        bool createdUserSettings = false;
+        bool createdGlobalPermissionGrants = false;
+        bool createdAllow = false;
         if (string.IsNullOrWhiteSpace(dataDirectory) || !Path.IsPathFullyQualified(dataDirectory))
-            return result;
+            return new(result, false, false, false);
         var ledgerPath = Path.Combine(dataDirectory, LedgerFileName);
-        if (!File.Exists(ledgerPath)) return result;
+        if (!File.Exists(ledgerPath)) return new(result, false, false, false);
         try
         {
-            if ((File.GetAttributes(ledgerPath) & FileAttributes.ReparsePoint) != 0) return result;
+            if ((File.GetAttributes(ledgerPath) & FileAttributes.ReparsePoint) != 0) return new(result, false, false, false);
             using var fs = new FileStream(ledgerPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var doc = JsonNode.Parse(fs) as JsonObject;
             if (doc?["ownedGrants"] is JsonArray grants)
@@ -102,9 +113,12 @@ public static class ProtectedPathDelegation
                         result.Add(text);
                 }
             }
+            createdUserSettings = doc?["createdUserSettings"] is JsonValue cus && cus.TryGetValue<bool>(out var cusVal) && cusVal;
+            createdGlobalPermissionGrants = doc?["createdGlobalPermissionGrants"] is JsonValue cgp && cgp.TryGetValue<bool>(out var cgpVal) && cgpVal;
+            createdAllow = doc?["createdAllow"] is JsonValue ca && ca.TryGetValue<bool>(out var caVal) && caVal;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
-        return result;
+        return new(result, createdUserSettings, createdGlobalPermissionGrants, createdAllow);
     }
 
     public static bool HasOwnedGrants(string dataDirectory) => ReadOwnedGrants(dataDirectory).Count > 0;
@@ -144,10 +158,16 @@ public static class ProtectedPathDelegation
                             !uninstalled &&
                             settings.DelegateProtectedPaths &&
                             settings.IsTakeoverEnabled() &&
+                            settings.TakeoverAntigravity &&
+                            settings.TakeoverOrca &&
                             IsHostVersionEligible(catalog, hostVersionOverride);
 
-        var owned = ReadOwnedGrants(settings.DataDirectory);
-        if (!shouldEnable && owned.Count == 0)
+        var ledger = ReadLedgerState(settings.DataDirectory);
+        var owned = ledger.Owned;
+        bool createdUserSettings = ledger.CreatedUserSettings;
+        bool createdGlobalPermissionGrants = ledger.CreatedGlobalPermissionGrants;
+        bool createdAllow = ledger.CreatedAllow;
+        if (!shouldEnable && owned.Count == 0 && !createdUserSettings && !createdGlobalPermissionGrants && !createdAllow)
         {
             if (File.Exists(ledgerPath)) File.Delete(ledgerPath);
             return [];
@@ -156,17 +176,54 @@ public static class ProtectedPathDelegation
         var originalBytes = File.ReadAllBytes(configPath);
         var originalHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(originalBytes));
         var root = JsonNode.Parse(originalBytes) as JsonObject ?? throw new InvalidDataException("Invalid Antigravity config.json");
-        var userSettings = root["userSettings"] as JsonObject ?? throw new InvalidDataException("Missing userSettings in Antigravity config.json");
-        var globalGrants = userSettings["globalPermissionGrants"] as JsonObject;
-        if (globalGrants == null)
+        bool configChanged = false;
+        JsonObject userSettings;
+        if (!root.ContainsKey("userSettings"))
         {
             if (!shouldEnable)
             {
                 if (File.Exists(ledgerPath)) File.Delete(ledgerPath);
                 return [];
             }
+            userSettings = new JsonObject();
+            root["userSettings"] = userSettings;
+            createdUserSettings = true;
+            configChanged = true;
+        }
+        else if (root["userSettings"] is JsonObject us)
+        {
+            userSettings = us;
+        }
+        else
+        {
+            throw new InvalidDataException("Missing userSettings in Antigravity config.json");
+        }
+
+        JsonObject globalGrants;
+        if (!userSettings.ContainsKey("globalPermissionGrants") || userSettings["globalPermissionGrants"] == null)
+        {
+            if (!shouldEnable)
+            {
+                if (createdUserSettings && userSettings.Count == 0)
+                {
+                    root.Remove("userSettings");
+                    WriteConfigAtomic(configPath, root, originalHash);
+                }
+                if (File.Exists(ledgerPath)) File.Delete(ledgerPath);
+                return [];
+            }
             globalGrants = new JsonObject();
             userSettings["globalPermissionGrants"] = globalGrants;
+            createdGlobalPermissionGrants = true;
+            configChanged = true;
+        }
+        else if (userSettings["globalPermissionGrants"] is JsonObject gg)
+        {
+            globalGrants = gg;
+        }
+        else
+        {
+            throw new InvalidDataException("Invalid globalPermissionGrants in Antigravity config.json");
         }
 
         var allowList = new List<string>();
@@ -179,9 +236,11 @@ public static class ProtectedPathDelegation
             }
         }
 
-        bool configChanged = false;
         if (shouldEnable)
         {
+            if (!globalGrants.ContainsKey("allow"))
+                createdAllow = true;
+
             var desiredGrants = catalog.Entries.Select(e => e.Grant).Distinct(StringComparer.Ordinal).ToArray();
             var desiredSet = new HashSet<string>(desiredGrants, StringComparer.Ordinal);
 
@@ -206,7 +265,7 @@ public static class ProtectedPathDelegation
             }
 
             // Write-ahead ledger before touching config.json so crash recovery always knows what we added.
-            WriteLedgerAtomic(ledgerPath, owned);
+            WriteLedgerAtomic(ledgerPath, owned, createdUserSettings, createdGlobalPermissionGrants, createdAllow);
             if (configChanged)
             {
                 globalGrants["allow"] = new JsonArray(allowList.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
@@ -216,14 +275,30 @@ public static class ProtectedPathDelegation
         }
         else
         {
+            bool allowChanged = false;
             foreach (var grant in owned)
             {
                 if (allowList.RemoveAll(a => string.Equals(a, grant, StringComparison.Ordinal)) > 0)
+                {
+                    allowChanged = true;
+                    configChanged = true;
+                }
+            }
+            if (allowList.Count == 0 && createdAllow)
+            {
+                if (globalGrants.Remove("allow"))
                     configChanged = true;
             }
-            if (configChanged)
+            else if (allowChanged)
             {
                 globalGrants["allow"] = new JsonArray(allowList.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
+            }
+            if (globalGrants.Count == 0 && createdGlobalPermissionGrants && userSettings.Remove("globalPermissionGrants"))
+                configChanged = true;
+            if (userSettings.Count == 0 && createdUserSettings && root.Remove("userSettings"))
+                configChanged = true;
+            if (configChanged)
+            {
                 WriteConfigAtomic(configPath, root, originalHash);
             }
             if (File.Exists(ledgerPath)) File.Delete(ledgerPath);
@@ -371,13 +446,21 @@ public static class ProtectedPathDelegation
         }
     }
 
-    private static void WriteLedgerAtomic(string ledgerPath, IEnumerable<string> owned)
+    private static void WriteLedgerAtomic(
+        string ledgerPath,
+        IEnumerable<string> owned,
+        bool createdUserSettings,
+        bool createdGlobalPermissionGrants,
+        bool createdAllow)
     {
         var payload = new JsonObject
         {
             ["schemaVersion"] = "1.0",
             ["updatedAt"] = DateTimeOffset.UtcNow.ToString("O"),
-            ["ownedGrants"] = new JsonArray(owned.OrderBy(s => s, StringComparer.Ordinal).Select(s => (JsonNode?)JsonValue.Create(s)).ToArray())
+            ["ownedGrants"] = new JsonArray(owned.OrderBy(s => s, StringComparer.Ordinal).Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
+            ["createdUserSettings"] = createdUserSettings,
+            ["createdGlobalPermissionGrants"] = createdGlobalPermissionGrants,
+            ["createdAllow"] = createdAllow
         };
         var tmp = ledgerPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try

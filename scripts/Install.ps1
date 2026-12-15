@@ -3,6 +3,7 @@ param(
     [string]$GeminiRoot = (Join-Path $env:USERPROFILE '.gemini'),
     [string]$DataDirectory = '',
     [string]$AntigravityPath = '',
+    [string]$OrcaPath = '',
     [string]$Proxy = '',
     [ValidateSet('Codex','Preserve')][string]$ReviewMode = 'Codex',
     [ValidateSet('Conservative','ModelOnly')][string]$ReviewRouting = 'Conservative',
@@ -112,14 +113,20 @@ if ($CleanupBundlePath -and ![string]::IsNullOrWhiteSpace($BundlePath)) {
     if ($taskBundle.StartsWith($taskRepairPrefix, [StringComparison]::OrdinalIgnoreCase) -and (Split-Path $taskBundle -Leaf) -like 'repair-*') { $taskCleanupBundle = $true }
 }
 if ($taskOldApproval -and !$PSBoundParameters.ContainsKey('Proxy')) { $Proxy = [string]$taskOldApproval.proxy }
-if ([string]::IsNullOrWhiteSpace($AntigravityPath)) {
+if ([string]::IsNullOrWhiteSpace($AntigravityPath) -or [string]::IsNullOrWhiteSpace($OrcaPath)) {
     $taskPrevError = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
-        $taskDetectRaw = & $taskBundleRuntime $taskBundleAssembly detect --gemini-root $GeminiRoot --data-dir $DataDirectory --skip-login-check 2>$null
+        $taskDetectArgs = @($taskBundleAssembly, 'detect', '--gemini-root', $GeminiRoot, '--data-dir', $DataDirectory, '--skip-login-check')
+        if (![string]::IsNullOrWhiteSpace($AntigravityPath)) { $taskDetectArgs += @('--antigravity', $AntigravityPath) }
+        if (![string]::IsNullOrWhiteSpace($OrcaPath)) { $taskDetectArgs += @('--orca', $OrcaPath) }
+        $taskDetectRaw = & $taskBundleRuntime @taskDetectArgs 2>$null
         if ($LASTEXITCODE -eq 0 -and $taskDetectRaw) {
             $taskDetected = ($taskDetectRaw -join [Environment]::NewLine) | ConvertFrom-Json
-            if ([string]::IsNullOrWhiteSpace($AntigravityPath) -and $taskDetected.antigravity.found) {
+            if ([string]::IsNullOrWhiteSpace($AntigravityPath) -and $taskDetected.antigravity -and $taskDetected.antigravity.found) {
                 $AntigravityPath = [string]$taskDetected.antigravity.path
+            }
+            if ([string]::IsNullOrWhiteSpace($OrcaPath) -and $taskDetected.orca -and $taskDetected.orca.found) {
+                $OrcaPath = [string]$taskDetected.orca.path
             }
         }
     } catch {} finally { $ErrorActionPreference = $taskPrevError }
@@ -128,16 +135,21 @@ if ([string]::IsNullOrWhiteSpace($AntigravityPath)) {
 if (![string]::IsNullOrWhiteSpace($AntigravityPath) -and !(Test-Path -LiteralPath $AntigravityPath -PathType Leaf)) {
     throw ('Specified Antigravity executable not found: ' + $AntigravityPath)
 }
+if (![string]::IsNullOrWhiteSpace($OrcaPath) -and !(Test-Path -LiteralPath $OrcaPath -PathType Leaf)) {
+    throw ('Specified Orca executable not found: ' + $OrcaPath)
+}
 
 $taskConfigHash = (Get-FileHash -LiteralPath $taskAppConfig -Algorithm SHA256).Hash
 $taskAppState = Get-Content -Encoding UTF8 -LiteralPath $taskAppConfig -Raw | ConvertFrom-JsonHashtable
-if (!$taskAppState.ContainsKey('userSettings')) { throw 'Unknown Antigravity settings layout' }
+Assert-ValidAntigravityConfigDocument $taskAppState
+$taskCreatedUserSettings = !$taskAppState.ContainsKey('userSettings')
+$taskCreatedSidecars = !$taskAppState.ContainsKey('sidecars')
 $taskSidecarId = 'gravity-guardian/reviewer'
 $taskOldSidecar = if ($taskAppState.sidecars) { $taskAppState.sidecars[$taskSidecarId] } else { $null }
 
 $taskPlan = @{
     pluginDirectory = $taskPlugin; applicationConfig = $taskAppConfig; dataDirectory = $DataDirectory
-    antigravityPath = $AntigravityPath; proxy = $Proxy
+    antigravityPath = $AntigravityPath; orcaPath = $OrcaPath; proxy = $Proxy
     distribution = $taskDistribution; dotnetPath = $taskRuntime
     model = 'codex-auto-review'; effort = 'low'; reviewMode = $ReviewMode; reviewRouting = $ReviewRouting; reviewerBackend = 'NativeGuardian'
     commitMethod = $(if ($UseVerifiedCopyCommit) { 'verified-copy' } else { 'directory-move' })
@@ -185,6 +197,7 @@ if ($taskOldApproval -and (Test-Path -LiteralPath $taskInstalledPricing -PathTyp
 }
 
 $taskResolvedAntigravity = if ([string]::IsNullOrWhiteSpace($AntigravityPath)) { '' } else { [IO.Path]::GetFullPath($AntigravityPath) }
+$taskResolvedOrca = if ([string]::IsNullOrWhiteSpace($OrcaPath)) { '' } else { [IO.Path]::GetFullPath($OrcaPath) }
 $taskCodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
 
 $taskApproval = @{
@@ -192,6 +205,7 @@ $taskApproval = @{
     codexHome = $taskCodexHome; dataDirectory = $taskData
     antigravityConfigDirectory = $taskConfigRoot; policyDirectory = (Join-Path $taskPlugin 'policy/effective-codex')
     transcriptRoots = @((Join-Path $GeminiRoot 'antigravity/brain'), (Join-Path $GeminiRoot 'antigravity-cli/brain'), (Join-Path $GeminiRoot 'antigravity-ide/brain'))
+    transcriptRootPatterns = @(Get-DefaultTranscriptRootPatterns)
     reviewTimeoutSeconds = 90; hookTimeoutSeconds = 100; maxInputBytes = 1048576; maxQueue = 8
     enableNativeRouting = ($ReviewRouting -eq 'Conservative')
     enableNativeState = $true; nativeStateLogPath = (Join-Path $env:APPDATA 'Antigravity/logs/main.log'); nativeStateTimeoutMilliseconds = 4000; maxNativeHistoryBytes = 8388608
@@ -200,6 +214,8 @@ $taskApproval = @{
     delegateProtectedPaths = $true
     enableDestructiveCommandFuse = $true
     unattendedMode = $false
+    takeoverAntigravity = $true
+    takeoverOrca = $true
     enableDetailedLogs = [bool]$EnableDetailedLogs; maxLogSegmentBytes = 16777216
 }
 
@@ -209,6 +225,7 @@ if ($taskOldApproval) {
     }
     foreach ($taskKey in $taskOldApproval.Keys) {
         if ($taskKey -in @('dataDirectory','antigravityConfigDirectory')) { continue }
+        if ($taskKey -eq 'transcriptRootPatterns' -and $null -eq $taskOldApproval[$taskKey]) { continue }
         if ($taskInstallOptions.ContainsKey($taskKey) -and $PSBoundParameters.ContainsKey($taskInstallOptions[$taskKey])) { continue }
         $taskApproval[$taskKey] = $taskOldApproval[$taskKey]
     }
@@ -259,7 +276,9 @@ if ($taskHadPrevious) {
     Clear-DelegatedProtectedGrants -ConfigRoot $taskConfigRoot -DataDirectory $taskData
     $taskConfigHash = (Get-FileHash -LiteralPath $taskAppConfig -Algorithm SHA256).Hash
     $taskAppState = Get-Content -Encoding UTF8 -LiteralPath $taskAppConfig -Raw | ConvertFrom-JsonHashtable
-    if (!$taskAppState.ContainsKey('userSettings')) { throw 'Unknown Antigravity settings layout' }
+    Assert-ValidAntigravityConfigDocument $taskAppState
+    $taskCreatedUserSettings = !$taskAppState.ContainsKey('userSettings')
+    $taskCreatedSidecars = !$taskAppState.ContainsKey('sidecars')
     $taskOldSidecar = if ($taskAppState.sidecars) { $taskAppState.sidecars[$taskSidecarId] } else { $null }
     Copy-Item -LiteralPath $taskAppConfig -Destination (Join-Path $taskBackup 'config.json.original') -Force
 }
@@ -292,6 +311,7 @@ New-Item -ItemType Directory -Path (Split-Path $taskPlugin) -Force | Out-Null
     }
 $taskPluginCommitted = $true
 
+if (!$taskAppState.ContainsKey('userSettings')) { $taskAppState['userSettings'] = @{} }
 if (!$taskAppState.sidecars) { $taskAppState.sidecars = @{} }
 $taskAppState.sidecars[$taskSidecarId] = @{ enabled = $true }
 $taskTemp = $taskAppConfig + '.gravity-guardian.tmp'
@@ -309,13 +329,17 @@ $taskRestoreSidecar = if ($taskPreviousManifest) { $taskPreviousManifest.oldSide
 $taskModeChanges = if ($taskPreviousManifest.reviewModeChanges) { @($taskPreviousManifest.reviewModeChanges) } else { @() }
 if ($ReviewMode -eq 'Codex') { $taskModeChanges = @(Set-CodexReviewMode -ConfigRoot $taskConfigRoot -BackupDirectory $taskBackup -PreviousChanges $taskModeChanges) }
 
+$taskRestoreCreatedUserSettings = if ($taskPreviousManifest -and $taskPreviousManifest.ContainsKey('createdUserSettings')) { [bool]$taskPreviousManifest.createdUserSettings } else { [bool]$taskCreatedUserSettings }
+$taskRestoreCreatedSidecars = if ($taskPreviousManifest -and $taskPreviousManifest.ContainsKey('createdSidecars')) { [bool]$taskPreviousManifest.createdSidecars } else { [bool]$taskCreatedSidecars }
+
 $taskManifest = @{
     installedAt = [DateTime]::UtcNow.ToString('O'); pluginDirectory = $taskPlugin; configRoot = $taskConfigRoot
-    geminiRoot = [IO.Path]::GetFullPath($GeminiRoot); antigravityPath = $taskResolvedAntigravity
+    geminiRoot = [IO.Path]::GetFullPath($GeminiRoot); antigravityPath = $taskResolvedAntigravity; orcaPath = $taskResolvedOrca
     distribution = $taskDistribution; dotnetPath = $taskRuntime
     backupDirectory = $taskRestoreBackup; latestUpgradeBackup = $taskBackup
     hadPreviousPlugin = $taskRestorePreviousPlugin; oldSidecar = $taskRestoreSidecar; sidecarId = $taskSidecarId
     reviewMode = $ReviewMode; reviewModeChanges = @($taskModeChanges)
+    createdUserSettings = $taskRestoreCreatedUserSettings; createdSidecars = $taskRestoreCreatedSidecars
 }
 # A prior background-only installation may have installed or modified a desktop launcher.
 foreach ($key in @('launcherPath', 'installedLauncherHash', 'launcherExisted')) {
@@ -331,6 +355,8 @@ $taskPanel.dataDirectory = $taskData
 $taskPanel.geminiRoot = [IO.Path]::GetFullPath($GeminiRoot)
 if ($taskResolvedAntigravity) { $taskPanel.antigravityPath = $taskResolvedAntigravity }
 elseif (!$taskPanel.ContainsKey('antigravityPath')) { $taskPanel.antigravityPath = '' }
+if ($taskResolvedOrca) { $taskPanel.orcaPath = $taskResolvedOrca }
+elseif (!$taskPanel.ContainsKey('orcaPath')) { $taskPanel.orcaPath = '' }
 $taskPanel.Remove('codexPath')
 if (!$taskPanel.ContainsKey('autoCheckUpdates')) { $taskPanel.autoCheckUpdates = $true }
 if (!$taskPanel.ContainsKey('autoUpdate')) { $taskPanel.autoUpdate = $true }
@@ -366,6 +392,9 @@ Remove-Item -LiteralPath $taskIncomplete -Force
         }
         $taskCurrentApp = Read-PortableJson $taskAppConfig
         if ($taskSidecarCommitted -and $taskCurrentApp.sidecars -and $taskCurrentApp.sidecars[$taskSidecarId].Count -eq 1 -and $taskCurrentApp.sidecars[$taskSidecarId].enabled -eq $true) { Set-PortableSidecar $taskConfigRoot $taskOldSidecar }
+        if ($taskSidecarCommitted -and ($taskCreatedUserSettings -or $taskCreatedSidecars)) {
+            Remove-CreatedConfigSections -ConfigRoot $taskConfigRoot -CreatedUserSettings $taskCreatedUserSettings -CreatedSidecars $taskCreatedSidecars
+        }
         if (($taskPluginCommitted -or $taskCopyStarted) -and (Test-Path -LiteralPath $taskPlugin)) {
             $taskFailedCopy = [IO.Path]::GetFullPath((Join-Path $taskBackup 'failed-plugin-copy'))
             if ($taskPlugin -ne [IO.Path]::GetFullPath((Join-Path $taskConfigRoot 'plugins/gravity-guardian')) -or !$taskFailedCopy.StartsWith($taskBackup + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Rollback target escaped installation directories' }
