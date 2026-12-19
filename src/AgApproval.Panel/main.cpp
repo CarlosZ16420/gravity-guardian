@@ -2606,7 +2606,7 @@ void CreateChildControls(HWND hwnd) {
     g_app.chkBypassMcpReview = button(L"跳过 MCP 审核", ID_CHK_BYPASS_MCP);
     g_app.btnMcpAllowlist = button(L"MCP 白名单…", ID_BTN_MCP_ALLOWLIST);
     g_app.chkDelegateWorkspaceWrites = button(L"放行工作区内写入", ID_CHK_WORKSPACE_WRITES);
-    g_app.chkDelegateSandboxedCommands = button(L"放行沙盒内常规命令", ID_CHK_SANDBOXED_COMMANDS);
+    g_app.chkDelegateSandboxedCommands = button(L"跳过沙盒命令审核", ID_CHK_SANDBOXED_COMMANDS);
     g_app.chkDelegateWebSearch = button(L"放行联网搜索", ID_CHK_WEB_SEARCH);
     g_app.chkAutostart = button(L"开机自启 · 收回托盘", ID_CHK_AUTOSTART);
     g_app.chkAutoUpdate = button(L"启动时自动更新", ID_CHK_AUTO_UPDATE);
@@ -2646,11 +2646,11 @@ void CreateChildControls(HWND hwnd) {
     SetControlTooltip(g_app.chkBypassMcpReview,
         L"默认关闭。开启后跳过全部 MCP 工具（mcp_*、call_mcp_tool 及资源读取）的模型审核，交由 Antigravity 原生权限规则判定。");
     SetControlTooltip(g_app.btnMcpAllowlist,
-        L"管理跳过模型审核的 MCP 白名单，支持精确工具名、通配符（mcp_agy-fast_*）、server 前缀及 server/tool。");
+        L"直接注册的工具按完整名称匹配（如 mcp_agy-fast_*）。有独立服务器字段时用 server 或 server/tool。通配符可能匹配多个服务器。");
     SetControlTooltip(g_app.chkDelegateWorkspaceWrites,
         L"默认关闭。开启后在终端沙盒生效时，将工作区内非敏感路径的文件编辑/写入直接交回原生权限规则（.git/.github/.env/.vscode/密钥与重解析点仍强制送审）。");
     SetControlTooltip(g_app.chkDelegateSandboxedCommands,
-        L"默认关闭。开启后在默认沙盒模式且未绕过沙盒时，将工作区内非后台常规命令交回原生权限规则；PWS 误删保护仍优先拦截高危删除。");
+        L"默认关闭。默认沙盒开启时，工作区内未绕过沙盒的非后台命令跳过模型审核，交给原生权限规则。不限命令内容，可能修改文件。已启用的误删保护仍优先。");
     SetControlTooltip(g_app.chkDelegateWebSearch,
         L"默认关闭。开启后将 search_web 联网检索直接交回原生权限规则，不消耗审核模型额度。");
 }

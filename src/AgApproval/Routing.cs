@@ -103,7 +103,7 @@ public static class ReviewRouting
         return EvaluateRawAsync(input.Tool,input.Conversation,input.Cwd,workspaces,args,permissions,settings,ct);
     }
 
-    public static async Task<ReviewRoute> EvaluateRawAsync(string tool,string conversation,string cwd,string[] workspaces,JsonObject args,JsonNode permissions,Settings settings,CancellationToken ct)
+    public static async Task<ReviewRoute> EvaluateRawAsync(string tool,string conversation,string cwd,string[] workspaces,JsonObject args,JsonNode permissions,Settings settings,CancellationToken ct,bool allowOptionalDelegation=true)
     {
         if (!settings.EnableNativeRouting) return ReviewRoute.Model("Native routing disabled.");
         var global=permissions["global_settings"]!;
@@ -113,11 +113,11 @@ public static class ReviewRouting
         if(project.Count>1) return ReviewRoute.Model("Ambiguous native project scope.");
         if(project.Count==1 && project[0]?["settings"]?["enableTerminalSandbox"] is JsonValue sandboxOverride)
             sandbox=sandboxOverride.GetValue<bool>();
-        if(args["BypassSandbox"] is JsonValue bypass && (!bypass.TryGetValue<bool>(out var bypassValue)||bypassValue))
+        if(args.ContainsKey("BypassSandbox") && (args["BypassSandbox"] is not JsonValue bypass || !bypass.TryGetValue<bool>(out var bypassValue)||bypassValue))
             return ReviewRoute.Model("Requested or ambiguous sandbox bypass.");
-        if(TryEvaluateMcpRoute(tool,args,settings,out var mcpRoute))
+        if(allowOptionalDelegation && TryEvaluateMcpRoute(tool,args,settings,out var mcpRoute))
             return mcpRoute;
-        if(tool=="search_web" && settings.DelegateWebSearch)
+        if(allowOptionalDelegation && tool=="search_web" && settings.DelegateWebSearch)
         {
             if(args.Any(p=>p.Key is not ("query" or "domain"))||
                 args["query"] is not JsonValue qv||!qv.TryGetValue<string>(out var query)||string.IsNullOrWhiteSpace(query)||query.Length>4000||
@@ -219,7 +219,7 @@ public static class ReviewRouting
         }
         if(tool is ("write_file" or "edit_file" or "write_to_file" or "replace_file_content" or "multi_replace_file_content"))
         {
-            if(!settings.DelegateWorkspaceWrites)
+            if(!allowOptionalDelegation || !settings.DelegateWorkspaceWrites)
                 return ReviewRoute.Model("Tool has no deterministic read-only rule.");
             if(!sandbox)
                 return ReviewRoute.Model("Native sandbox configuration is not established.");
@@ -236,7 +236,7 @@ public static class ReviewRouting
         if(tool!="run_command") return ReviewRoute.Model("Tool has no deterministic read-only rule.");
         if(!isDefaultPreset || !sandbox)
             return ReviewRoute.Model("Native Default sandbox configuration is not established.");
-        if(settings.DelegateSandboxedCommands && TryEvaluateSandboxedCommand(args,cwd,workspaces))
+        if(allowOptionalDelegation && settings.DelegateSandboxedCommands && TryEvaluateSandboxedCommand(args,cwd,workspaces))
             return ReviewRoute.Native("sandboxed_command_delegation");
         if(args.Any(p=>p.Key is not ("CommandLine" or "Cwd" or "cwd" or "WaitMsBeforeAsync" or "toolSummary" or "BypassSandbox")))
             return ReviewRoute.Model("Unsupported command execution arguments.");
@@ -307,22 +307,13 @@ public static class ReviewRouting
                 ? FileSystemName.MatchesSimpleExpression(expr, value, ignoreCase: true)
                 : string.Equals(expr, value, StringComparison.OrdinalIgnoreCase);
 
+        // Flat identifiers have no reliable server/tool separator.
         if (isEagerMcp)
-        {
-            var body = tool[4..];
-            if (pattern.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase))
-                return MatchExpr(pattern, tool);
-            if (pattern.Contains('/'))
-                return MatchExpr(pattern.Replace('/', '_'), body);
-            if (pattern.IndexOfAny(['*', '?']) >= 0)
-                return MatchExpr(pattern, body);
-            return body.StartsWith(pattern + "_", StringComparison.OrdinalIgnoreCase);
-        }
-        var canonical = $"mcp_{serverName}_{mcpToolName}";
-        if (pattern.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase))
-            return MatchExpr(pattern, canonical);
-        if (pattern.Contains('/'))
-            return MatchExpr(pattern, $"{serverName}/{mcpToolName}");
+            return pattern.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase) && MatchExpr(pattern, tool);
+        int slash = pattern.IndexOf('/');
+        if (slash >= 0)
+            return MatchExpr(pattern[..slash], serverName!) && MatchExpr(pattern[(slash+1)..], mcpToolName!);
+        if (pattern.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase)) return false;
         return MatchExpr(pattern, serverName!);
     }
 
@@ -330,7 +321,7 @@ public static class ReviewRouting
     {
         if (args.Any(p => p.Key is not ("CommandLine" or "Cwd" or "cwd" or "WaitMsBeforeAsync" or "NotificationTimeoutSeconds" or "IsDaemon" or "toolSummary" or "BypassSandbox")))
             return false;
-        if (args["IsDaemon"] is JsonValue daemon && (!daemon.TryGetValue<bool>(out var isDaemon) || isDaemon))
+        if (args.ContainsKey("IsDaemon") && (args["IsDaemon"] is not JsonValue daemon || !daemon.TryGetValue<bool>(out var isDaemon) || isDaemon))
             return false;
         if (args["CommandLine"] is not JsonValue cmdVal || !cmdVal.TryGetValue<string>(out var cmd) || string.IsNullOrWhiteSpace(cmd))
             return false;
@@ -628,6 +619,8 @@ public static class ScopedRead
             var relative=Path.GetRelativePath(root,full);
             var parts=relative.Split(new[]{'\\','/'},StringSplitOptions.RemoveEmptyEntries);
             if(parts.Length==0||parts.Any(part=>part.StartsWith('.')||Sensitive(part)))return false;
+            if(parts[^1].Equals("AGENTS.md",StringComparison.OrdinalIgnoreCase)||
+               parts[^1].Equals("AGENTS.override.md",StringComparison.OrdinalIgnoreCase))return false;
             // Verify every existing ancestor (and the target itself if present) has no reparse points.
             string? check=full;
             while(check!=null&&!File.Exists(check)&&!Directory.Exists(check))

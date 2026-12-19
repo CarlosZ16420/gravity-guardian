@@ -300,7 +300,8 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
         var action=new JsonObject{["toolCall"]=call.DeepClone(),["stepIdx"]=payload["stepIdx"]?.DeepClone(),["conversationId"]=conversation,["workspacePaths"]=workspace.DeepClone(),["cwd"]=cwd};
         var permissions=PermissionSnapshot.Read(settings,workspace);
         var workspaces=workspace.Select(w=>w!.GetValue<string>()).ToArray();
-        var route=await ReviewRouting.EvaluateRawAsync(tool,conversation,cwd,workspaces,args,permissions,settings,ct);
+        // This path lacks the bound input required by the normal pre-routing guards.
+        var route=await ReviewRouting.EvaluateRawAsync(tool,conversation,cwd,workspaces,args,permissions,settings,ct,allowOptionalDelegation:false);
         var hash = Json.Hash(ReviewAdapter.Canonical(action)+ReviewAdapter.Canonical(permissions));
         return (hash, route, NativeApproval.Handoff("", hash, tool, args, cwd, permissions));
     }

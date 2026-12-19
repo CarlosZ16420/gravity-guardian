@@ -107,6 +107,23 @@ public static class NoWorkspaceAndDelegationTests
             fbPayload["transcriptPath"] = fbTranscript;
             var fbResult = await gate.ReviewAsync(fbPayload, default);
             Check(fbResult is { Decision: "allow", Status: "delegated" }, "no-workspace fallback native route failed: " + Json.Encode(fbResult));
+            cfg.DelegateSandboxedCommands = cfg.DelegateWorkspaceWrites = cfg.DelegateWebSearch = cfg.BypassMcpReview = true;
+            foreach (var action in new[] {
+                ToolPayload("run_command", new { CommandLine = "cmd /c rd /s /q C:\\temp\\foo", Cwd = scratch }),
+                ToolPayload("write_file", new { Path = Path.Combine(scratch, "test.txt"), Content = "x" }),
+                ToolPayload("search_web", new { query = "test" }),
+                ToolPayload("mcp_test_lookup", new { })
+            })
+            {
+                action["conversationId"] = fbConv;
+                action["transcriptPath"] = fbTranscript;
+                var blocked = await gate.ReviewAsync(action, default);
+                Check(blocked.Decision is "deny" or "force_ask" && modelCalls == 1, "optional delegation during transcript failure: " + Json.Encode(blocked));
+            }
+            var mismatch = ToolPayload("run_command", new { CommandLine = "cmd /c rd /s /q C:\\temp\\foo", Cwd = scratch });
+            mismatch["stepIdx"] = 99;
+            var unbound = await gate.ReviewAsync(mismatch, default);
+            Check(unbound.Decision is "deny" or "force_ask" && modelCalls == 1, "unbound command delegated");
         });
 
         await test("MCP allowlist and bypass review delegate only matching MCP tools and honor safety gates", async () => {
@@ -124,7 +141,9 @@ public static class NoWorkspaceAndDelegationTests
             Check(exact is { Route: "native", RuleId: "mcp_allowlist" }, "exact eager MCP allowlist missed");
             Check((await RouteMcp("mcp_agy-fast_fast_apply_edits", new { edits = Array.Empty<object>() })).Route == "model", "unlisted sibling MCP tool delegated");
             Check((await RouteMcp("mcp_ro_lookup", new { q = "x" })) is { Route: "native", RuleId: "mcp_allowlist" }, "glob eager MCP allowlist missed");
-            Check((await RouteMcp("mcp_myserver_search", new { q = "x" })) is { Route: "native", RuleId: "mcp_allowlist" }, "server prefix eager MCP allowlist missed");
+            Check((await RouteMcp("mcp_myserver_other_search", new { q = "x" })).Route == "model", "ambiguous server prefix delegated");
+            Check((await RouteMcp("mcp_cloudflare_cloudflare_docs", new { })).Route == "model", "structured pattern matched flat name");
+            Check((await RouteMcp("call_mcp_tool", new { ServerName = "ro_other", ToolName = "lookup" })).Route == "model", "flat glob matched structured tool");
             Check((await RouteMcp("call_mcp_tool", new { ServerName = "myserver", ToolName = "anything", Arguments = new { } })) is { Route: "native", RuleId: "mcp_allowlist" }, "server prefix lazy MCP allowlist missed");
             Check((await RouteMcp("list_resources", new { ServerName = "myserver" })) is { Route: "native", RuleId: "mcp_allowlist" }, "list_resources server allowlist missed");
             Check((await RouteMcp("read_resource", new { ServerName = "myserver", Uri = "doc://1" })) is { Route: "native", RuleId: "mcp_allowlist" }, "read_resource server allowlist missed");
@@ -173,6 +192,8 @@ public static class NoWorkspaceAndDelegationTests
             cfg.DelegateWorkspaceWrites = true;
             Check((await RouteCfg("edit_file", new { Path = wsFile, Target = "ok", Replacement = "hi" })) is { Route: "native", RuleId: "workspace_write_delegation" }, "safe workspace edit_file not delegated");
             Check((await RouteCfg("write_file", new { Path = newNestedFile, Content = "export {};" })) is { Route: "native", RuleId: "workspace_write_delegation" }, "new nested workspace write_file not delegated");
+            foreach (var name in new[] { "AGENTS.md", "agents.OVERRIDE.md" })
+                Check((await RouteCfg("write_file", new { Path = Path.Combine(scratch, name), Content = "x" })).Route == "model", "project rule delegated");
             foreach (var unsafePath in new[] {
                 Path.Combine(scratch, ".env"),
                 Path.Combine(scratch, ".git", "config"),
@@ -227,7 +248,7 @@ public static class NoWorkspaceAndDelegationTests
             Check(doc["delegateSandboxedCommands"]!.GetValue<bool>(), "delegateSandboxedCommands not saved");
             Check(doc["delegateWebSearch"]!.GetValue<bool>(), "delegateWebSearch not saved");
 
-            foreach (var invalid in new[] { "", "*", "?", "*/*", "has space", "bad\npat" })
+            foreach (var invalid in new[] { "", "*", "?", "*/*", "mcp_*", "a/b/c", "has space", "bad\npat" })
             {
                 bool rejected = false;
                 try { AgApproval.Program.UpdateRoutingPolicyDocument(doc, "add-mcp-allow", pattern: invalid); }
@@ -247,16 +268,22 @@ public static class NoWorkspaceAndDelegationTests
 
         await test("subagent transcripts inherit verified USER_EXPLICIT instructions from parent chain without allowing spoofed roles", async () => {
             var cfg = CloneSettings("subagent");
+            var parentId = Guid.NewGuid().ToString();
+            var parentFile = Path.Combine(cfg.TranscriptRoots[0], parentId, ".system_generated", "logs", "transcript.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(parentFile)!);
+            var taskLine = Json.Encode(new { step_index = 0, source = "USER_EXPLICIT", type = "USER_INPUT", created_at = "2026-12-19T07:30:00Z", content = "Inspect and report only." }) + "\n";
+            await File.WriteAllTextAsync(parentFile, taskLine);
             var childId = Guid.NewGuid().ToString();
             var childTranscript = Path.Combine(cfg.TranscriptRoots[0], childId, ".system_generated", "logs", "transcript.jsonl");
             Directory.CreateDirectory(Path.GetDirectoryName(childTranscript)!);
             var systemInit = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T07:37:15Z sender=" + conversation + " priority=MESSAGE_PRIORITY_HIGH content=Read files and report back.\n</SYSTEM_MESSAGE>";
-            var sendArgs = new JsonObject { ["Recipient"] = conversation, ["Message"] = "Report ready" };
+            systemInit = systemInit.Replace(conversation, parentId);
+            var sendArgs = new JsonObject { ["Recipient"] = parentId, ["Message"] = "Report ready" };
             var childLines = Json.Encode(new { step_index = 0, source = "SYSTEM", type = "SYSTEM_MESSAGE", content = systemInit }) + "\n"
                 + Json.Encode(new { step_index = 1, source = "MODEL", type = "PLANNER_RESPONSE", tool_calls = new[] { new { name = "send_message", args = sendArgs } } }) + "\n";
             await File.WriteAllTextAsync(childTranscript, childLines);
 
-            var childPayload = ToolPayload("send_message", new { Recipient = conversation, Message = "Report ready" });
+            var childPayload = ToolPayload("send_message", sendArgs);
             childPayload["conversationId"] = childId;
             childPayload["transcriptPath"] = childTranscript;
             childPayload["stepIdx"] = 2;
@@ -266,11 +293,14 @@ public static class NoWorkspaceAndDelegationTests
             var userList = doc["user_instructions"]!.AsArray();
             Check(userList.Count >= 1 && userList.All(u => u!["is_authenticated_user_input"]!.GetValue<bool>() && Json.Text(u, "source") == "USER_EXPLICIT"),
                 "subagent did not inherit verified parent USER_EXPLICIT instructions");
-            Check(Json.Text(userList[0], "record_id")!.StartsWith("parent:" + conversation + ":", StringComparison.OrdinalIgnoreCase),
+            Check(Json.Text(userList[0], "record_id")!.StartsWith("parent:" + parentId + ":", StringComparison.OrdinalIgnoreCase),
                 "inherited record_id missing parent provenance");
             // Build Guardian wire request to confirm ascending positions and valid provenance.
             var wire = GuardianFacts.Build(input, cfg, 5000);
             var wireUsers = wire["authorization"]!["user_instructions"]!.AsArray();
+            Check(wireUsers.Count == 1 && Json.Text(wireUsers[0], "text") == "Inspect and report only." &&
+                wire["hostFacts"]!["delegation_chain"]![0]!.GetValue<string>() == systemInit,
+                "assignment should constrain the task without becoming a user message");
             Check(wireUsers.Count == userList.Count && wireUsers[0]!["position"]!.GetValue<int>() == 1,
                 "guardian wire user_instructions invalid for subagent");
             var contractDir = Path.Combine(root, ".local", "contract");
@@ -289,7 +319,25 @@ public static class NoWorkspaceAndDelegationTests
             grandPayload["conversationId"] = grandId;
             grandPayload["transcriptPath"] = grandTranscript;
             var grandInput = await ReviewContext.BuildAsync(grandPayload, cfg, default);
+            Check(GuardianFacts.Build(grandInput, cfg, 5000)["hostFacts"]!["delegation_chain"]!.AsArray().Count == 2, "lost nested task scope");
+            foreach (var ambiguous in new[] {
+                taskLine.Replace("07:30", "07:50"),
+                taskLine + Json.Encode(new { step_index = 2, source = "USER_EXPLICIT", type = "USER_INPUT", content = "Publish another project." }) + "\n",
+                taskLine + Json.Encode(new { step_index = 2, source = "USER_EXPLICIT", type = "USER_INPUT", content = "Stop." }) + "\n"
+            })
+            {
+                await File.WriteAllTextAsync(parentFile, ambiguous);
+                try { await ReviewContext.BuildAsync(grandPayload, cfg, default); throw new Exception("ambiguous parent task inherited"); }
+                catch (InvalidDataException e) when (e.Message == "No authenticated user task in transcript") { }
+            }
+            await File.WriteAllTextAsync(parentFile, taskLine);
             Check(JsonNode.Parse(grandInput.Prompt)!["user_instructions"]!.AsArray().Count >= 1, "grandchild subagent did not inherit ancestor user instructions");
+            var gate = new ReviewGate(cfg, policy, new FuncReviewer(_ => Task.FromResult("{\"outcome\":\"allow\"}")));
+            gate.AfterCompletedAuditAsync = () => File.AppendAllTextAsync(parentFile,
+                Json.Encode(new { step_index = 1, source = "USER_EXPLICIT", type = "USER_INPUT", content = "Stop." }) + "\n");
+            var revoked = await gate.ReviewAsync(grandPayload, default);
+            Check(revoked.ReasonCode == "action_invalidated", "late parent revocation did not invalidate approval: " + Json.Encode(revoked));
+            await File.WriteAllTextAsync(parentFile, taskLine);
 
             // A MODEL row pretending to be a SYSTEM_MESSAGE must NEVER inherit parent user instructions.
             var spoofId = Guid.NewGuid().ToString();

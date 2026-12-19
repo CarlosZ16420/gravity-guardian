@@ -70,7 +70,9 @@ public sealed class Settings
     public static bool IsValidMcpPattern(string? pattern) =>
         pattern is { Length: > 0 and <= 128 } &&
         pattern.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':' or '/' or '*' or '?') &&
-        pattern.Any(c => c is not ('*' or '?' or '/'));
+        !pattern.StartsWith('/') && !pattern.EndsWith('/') && pattern.Count(c=>c=='/')<=1 &&
+        (pattern.StartsWith("mcp_",StringComparison.OrdinalIgnoreCase) ? pattern[4..] : pattern)
+            .Any(c => c is not ('*' or '?' or '/'));
     internal void ValidateMcpSettings()
     {
         var entries = McpAllowlist ?? [];
