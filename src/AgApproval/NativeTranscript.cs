@@ -32,7 +32,12 @@ public static class NativeTranscript
         for(int attempt=0;;attempt++)try{return await ReadOnceAsync(path,step,call,ct);}
         catch(Exception e)when(attempt==0&&e is IOException or InvalidDataException){await Task.Delay(50,ct);}
     }
-    private static async Task<NativeEvidence> ReadOnceAsync(string path,int step,JsonObject call,CancellationToken ct)
+    public static async Task<List<NativeRow>> ReadRowsAsync(string path,CancellationToken ct)
+    {
+        for(int attempt=0;;attempt++)try{return (await ReadValidatedRowsOnceAsync(path,ct)).Rows;}
+        catch(Exception e)when(attempt==0&&e is IOException or InvalidDataException){await Task.Delay(50,ct);}
+    }
+    private static async Task<(List<NativeRow> Rows,string RawHash)> ReadValidatedRowsOnceAsync(string path,CancellationToken ct)
     {
         using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
         if(stream.Length>32*1024*1024)throw new InvalidDataException("Transcript exceeds supported size");
@@ -62,6 +67,11 @@ public static class NativeTranscript
             }
             rows.Add(new(row,position,index,0,IsExplicitUser(row)));
         }
+        return (rows,Json.Hash(raw));
+    }
+    private static async Task<NativeEvidence> ReadOnceAsync(string path,int step,JsonObject call,CancellationToken ct)
+    {
+        var (rows,rawHash)=await ReadValidatedRowsOnceAsync(path,ct);
         var activeNonUser=new List<NativeRow>();int previous=-1,segment=1,batchEnd=-1;
         for(int i=0;i<rows.Count;i++)
         {
@@ -106,7 +116,7 @@ public static class NativeTranscript
         }
         else throw new InvalidDataException("Current request cannot be uniquely bound to the active native segment");
         var activePositions=activeNonUser.Where(r=>r.Step<step&&r.Position<=cutoff).Select(r=>r.Position).ToHashSet();
-        return new(rows,segment,cutoff,userCutoff,method,Json.Hash(raw),activePositions);
+        return new(rows,segment,cutoff,userCutoff,method,rawHash,activePositions);
     }
 
     private static int FindBatchResultEnd(List<NativeRow> rows,int proposalIndex,int count,int pendingStep)

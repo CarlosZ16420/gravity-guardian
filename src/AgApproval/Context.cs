@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace AgApproval;
 
@@ -34,7 +35,7 @@ public static class ReviewContext
         var step=payload["stepIdx"]?.GetValue<int>()??throw new InvalidDataException("Missing stepIdx");
         if(step<0)throw new InvalidDataException("Invalid stepIdx");
         var path=Json.Text(payload,"transcriptPath")??throw new InvalidDataException("Missing transcriptPath");
-        ValidateTranscriptPath(path,conversation,settings.TranscriptRoots,settings.TranscriptRootPatterns);
+        var convRoot=ConversationRoots.ValidateTranscriptPath(path,conversation,settings.TranscriptRoots,settings.TranscriptRootPatterns);
         var workspace=NormalizeWorkspaces(payload);
         var (cwd,workingDirectorySource)=ResolveWorkingDirectory(args,workspace);
         var action=new JsonObject{["toolCall"]=call.DeepClone(),["stepIdx"]=step,["conversationId"]=conversation,["workspacePaths"]=workspace.DeepClone(),["cwd"]=cwd,
@@ -61,6 +62,11 @@ public static class ReviewContext
             }
             else evidence.Add(record);
         }
+        bool inheritedParentUsers=false;
+        if(users.Count==0)
+        {
+            inheritedParentUsers=await TryLoadParentUserInstructionsAsync(users,conversation,convRoot,parsed.Rows,settings,ct);
+        }
         if(users.Count==0)throw new InvalidDataException("No authenticated user task in transcript");
         var modelUsers=new JsonArray(users.Select(u=>{
             var copy=u!.DeepClone().AsObject();
@@ -73,7 +79,9 @@ public static class ReviewContext
         var effectiveKnownPermissions=permissions.DeepClone().AsObject();effectiveKnownPermissions.Remove("sources");
         var environmentRevision=Json.Hash(ReviewAdapter.Canonical(new JsonObject{["workspaces"]=workspace.DeepClone(),["cwd"]=cwd,["permission_context"]=effectiveKnownPermissions}));
         var materialRevision=Json.Hash(ReviewAdapter.Canonical(new JsonObject{["action"]=fingerprint,["environment"]=environmentRevision,["rules"]=rules.DeepClone(),["files"]=states.DeepClone()}));
-        var nativeRecords=new JsonArray(users.Concat(evidence).OrderBy(r=>r!["native_position"]!.GetValue<int>()).Select(r=>r!.DeepClone()).ToArray());
+        var nativeRecords=new JsonArray((inheritedParentUsers
+            ? users.Concat(evidence.OrderBy(r=>r!["native_position"]!.GetValue<int>()))
+            : users.Concat(evidence).OrderBy(r=>r!["native_position"]!.GetValue<int>())).Select(r=>r!.DeepClone()).ToArray());
         JsonObject? nativeState=null;
         if(includeNativeState&&settings.EnableNativeState)
         {
@@ -163,6 +171,85 @@ public static class ReviewContext
         if(workspace.Count>0)
             return (Path.GetFullPath(workspace[0]!.GetValue<string>()),"first_mounted_workspace_fallback_not_runtime_verified");
         return ("","no_mounted_workspace");
+    }
+
+    private static readonly Regex SubagentParentSender=new(
+        @"<SYSTEM_MESSAGE>\r?\n\[Message\]\s+timestamp=[^\r\n]+?\s+sender=(?<sender>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\s|$)",
+        RegexOptions.CultureInvariant);
+
+    internal static string? TryExtractParentConversationId(IEnumerable<NativeRow> rows)
+    {
+        foreach(var row in rows)
+        {
+            if(row.Step!=0)continue;
+            if(Json.Text(row.Value,"source")!="SYSTEM"||Json.Text(row.Value,"type")!="SYSTEM_MESSAGE")continue;
+            var content=Json.Text(row.Value,"content");
+            if(string.IsNullOrWhiteSpace(content))continue;
+            var match=SubagentParentSender.Match(content);
+            if(match.Success&&Guid.TryParse(match.Groups["sender"].Value,out _))
+                return match.Groups["sender"].Value;
+        }
+        return null;
+    }
+
+    private static async Task<bool> TryLoadParentUserInstructionsAsync(
+        JsonArray users,
+        string conversation,
+        string convRoot,
+        List<NativeRow> initialRows,
+        Settings settings,
+        CancellationToken ct)
+    {
+        const int maxAncestorDepth=4;
+        var visited=new HashSet<string>(StringComparer.OrdinalIgnoreCase){conversation};
+        var currentConvRoot=convRoot;
+        var currentRows=initialRows;
+        for(int depth=0;depth<maxAncestorDepth;depth++)
+        {
+            var parentId=TryExtractParentConversationId(currentRows);
+            if(parentId==null||!visited.Add(parentId))return false;
+            var brainRoot=Path.GetDirectoryName(currentConvRoot);
+            if(string.IsNullOrEmpty(brainRoot))return false;
+            var parentPath=Path.Combine(brainRoot,parentId,".system_generated","logs","transcript.jsonl");
+            if(!File.Exists(parentPath))return false;
+            string parentConvRoot;
+            try
+            {
+                parentConvRoot=ConversationRoots.ValidateTranscriptPath(parentPath,parentId,settings.TranscriptRoots,settings.TranscriptRootPatterns);
+            }
+            catch(InvalidDataException){return false;}
+            List<NativeRow> parentRows;
+            try
+            {
+                parentRows=await NativeTranscript.ReadRowsAsync(parentPath,ct);
+            }
+            catch(Exception e)when(e is IOException or UnauthorizedAccessException or InvalidDataException){return false;}
+            int seq=0;
+            foreach(var row in parentRows.Where(r=>r.IsUser))
+            {
+                seq++;
+                var record=new JsonObject{
+                    ["record_id"]=$"parent:{parentId}:{row.Position}",
+                    ["step_index"]=row.Step,
+                    ["source"]=Json.Text(row.Value,"source"),
+                    ["type"]=Json.Text(row.Value,"type"),
+                    ["is_authenticated_user_input"]=true,
+                    ["role"]="user",
+                    ["native_position"]=seq,
+                    ["native_segment"]=$"parent:{parentId}",
+                    ["created_at"]=row.Value["created_at"]?.DeepClone(),
+                    ["truncation"]=new JsonObject{["upstream_fields"]=row.Value["truncated_fields"]?.DeepClone()??new JsonArray(),["bridge_content_truncated"]=false}
+                };
+                foreach(var key in new[]{"content","tool_calls","truncated_fields","status","error"})
+                    if(row.Value[key]!=null)record[key]=row.Value[key]!.DeepClone();
+                ReviewAdapter.SeparateNativeEnvelope(record);
+                users.Add(record);
+            }
+            if(users.Count>0)return true;
+            currentConvRoot=parentConvRoot;
+            currentRows=parentRows;
+        }
+        return false;
     }
 
     public static void ValidateTranscriptPath(string path,string conversation,string[] roots,string[]? rootPatterns=null) =>
