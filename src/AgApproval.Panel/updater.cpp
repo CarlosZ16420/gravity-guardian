@@ -63,14 +63,34 @@ std::wstring BytesToLowerHex(const unsigned char* bytes, size_t len) {
     return out;
 }
 
-bool HttpDownloadToFileOrMemory(
+constexpr bool RetryHttpStatus(DWORD code) {
+    return code == 408 || code == 500 || code == 502 || code == 503 || code == 504;
+}
+
+constexpr bool RetryNetworkError(DWORD code) {
+    return code == ERROR_WINHTTP_TIMEOUT || code == ERROR_WINHTTP_CANNOT_CONNECT ||
+           code == ERROR_WINHTTP_CONNECTION_ERROR || code == ERROR_WINHTTP_NAME_NOT_RESOLVED ||
+           code == ERROR_WINHTTP_RESEND_REQUEST;
+}
+
+static_assert(RetryHttpStatus(503) && !RetryHttpStatus(404) && !RetryHttpStatus(407));
+static_assert(RetryNetworkError(ERROR_WINHTTP_TIMEOUT) && !RetryNetworkError(ERROR_WINHTTP_SECURE_FAILURE));
+
+bool HttpDownloadOnce(
     const std::wstring& url,
     std::string* outMemory,
     const std::wstring& destFile,
     uint64_t maxBytes,
     std::wstring& outError,
-    uint64_t knownTotalBytes = 0,
-    const DownloadProgressCallback& onProgress = {}) {
+    uint64_t knownTotalBytes,
+    const DownloadProgressCallback& onProgress,
+    bool& retry) {
+
+    retry = false;
+    auto networkError = [&](const wchar_t* stage, DWORD code) {
+        retry = RetryNetworkError(code);
+        outError = std::wstring(stage) + L"（WinHTTP " + std::to_wstring(code) + L"）";
+    };
 
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
@@ -140,17 +160,24 @@ bool HttpDownloadToFileOrMemory(
     bool ok = false;
     HANDLE hFile = INVALID_HANDLE_VALUE;
     do {
-        if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-            !WinHttpReceiveResponse(hRequest, nullptr)) {
-            outError = L"请求更新资源失败（请检查网络连接或系统代理）";
+        if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+            networkError(L"发送更新请求失败", GetLastError());
+            break;
+        }
+        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+            networkError(L"接收更新响应失败", GetLastError());
             break;
         }
 
         DWORD statusCode = 0;
         DWORD statusLen = sizeof(statusCode);
         if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                 WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX) ||
-            statusCode < 200 || statusCode >= 300) {
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX)) {
+            networkError(L"读取更新响应状态失败", GetLastError());
+            break;
+        }
+        if (statusCode < 200 || statusCode >= 300) {
+            retry = RetryHttpStatus(statusCode);
             outError = L"更新服务器返回 HTTP 状态 " + std::to_wstring(statusCode);
             break;
         }
@@ -186,7 +213,7 @@ bool HttpDownloadToFileOrMemory(
         for (;;) {
             DWORD avail = 0;
             if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
-                outError = L"读取更新数据失败";
+                networkError(L"读取更新数据失败", GetLastError());
                 streamErr = true;
                 break;
             }
@@ -195,11 +222,15 @@ bool HttpDownloadToFileOrMemory(
                 DWORD toRead = static_cast<DWORD>(std::min<DWORD>(avail, static_cast<DWORD>(buf.size())));
                 DWORD got = 0;
                 if (!WinHttpReadData(hRequest, buf.data(), toRead, &got)) {
-                    outError = L"下载更新数据中断";
+                    networkError(L"下载更新数据中断", GetLastError());
                     streamErr = true;
                     break;
                 }
-                if (got == 0) break;
+                if (got == 0) {
+                    outError = L"更新数据提前结束";
+                    retry = streamErr = true;
+                    break;
+                }
                 totalRead += got;
                 if (totalRead > maxBytes) {
                     outError = L"更新文件超出大小限制";
@@ -228,6 +259,10 @@ bool HttpDownloadToFileOrMemory(
             }
             if (streamErr) break;
         }
+        if (!streamErr && totalBytes && totalRead < totalBytes) {
+            outError = L"更新数据不完整，收到 " + std::to_wstring(totalRead) + L" / " + std::to_wstring(totalBytes) + L" 字节";
+            retry = streamErr = true;
+        }
         if (!streamErr) {
             if (hFile != INVALID_HANDLE_VALUE) FlushFileBuffers(hFile);
             if (onProgress) onProgress(totalRead, totalBytes > 0 ? totalBytes : totalRead);
@@ -243,6 +278,23 @@ bool HttpDownloadToFileOrMemory(
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return ok;
+}
+
+bool HttpDownloadToFileOrMemory(
+    const std::wstring& url, std::string* outMemory, const std::wstring& destFile,
+    uint64_t maxBytes, std::wstring& outError, uint64_t knownTotalBytes = 0,
+    const DownloadProgressCallback& onProgress = {}) {
+    for (unsigned attempt = 1; ; ++attempt) {
+        bool retry = false;
+        outError.clear();
+        if (HttpDownloadOnce(url, outMemory, destFile, maxBytes, outError, knownTotalBytes, onProgress, retry))
+            return true;
+        if (!retry || attempt >= 3) {
+            if (attempt > 1) outError += L"（已尝试 " + std::to_wstring(attempt) + L" 次）";
+            return false;
+        }
+        Sleep(1000 * attempt);
+    }
 }
 
 } // namespace
@@ -574,6 +626,14 @@ void SetJsonBool(JsonValue& obj, const char* key, bool val) {
 }
 
 } // namespace
+
+void RecordUpdateFailure(const std::wstring& dataDir, const wchar_t* stage, const std::wstring& error) {
+    if (dataDir.empty()) return;
+    const auto dir = JoinPath(dataDir, L"updates");
+    if (!EnsureDirectoryTree(dir)) return;
+    const auto line = GetCurrentUtcIsoTimestamp() + L" v" PANEL_VERSION_WIDE L" [" + stage + L"] " + error + L"\r\n";
+    WriteFileUtf8Atomic(JoinPath(dir, L"last-update-failure.log"), WideToUtf8(line));
+}
 
 bool ReadUpdateStatus(const std::wstring& statusPath, UpdateStatusInfo& out) {
     out = UpdateStatusInfo{};

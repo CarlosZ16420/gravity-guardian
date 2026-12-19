@@ -7,6 +7,8 @@
 
 namespace panel {
 
+void RecordUpdateFailure(const std::wstring& dataDir, const wchar_t* stage, const std::wstring& error);
+
 using DownloadProgressCallback = std::function<void(uint64_t downloadedBytes, uint64_t totalBytes)>;
 
 struct UpdateConfig {

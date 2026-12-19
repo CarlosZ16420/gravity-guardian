@@ -7,7 +7,7 @@
 
 Windows 上的 Antigravity 工具审批助手，内置 Codex Native Guardian。
 
-![Source version](https://img.shields.io/badge/source-0.6.12-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.13-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -21,7 +21,9 @@ Antigravity 发起工具请求后，Guardian 结合你的指令与项目规则�
 
 [![审批总览：接管开关、用量、缓存命中率和估算费用，数据为演示值](assets/readme/panel-showcase.zh-CN.png)](assets/readme/panel-showcase.zh-CN.png)
 
-> 对应 **0.6.12 源码**，界面截图为演示数据。安装包以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准。
+> 对应 **0.6.13 源码**，界面截图为演示数据。安装包以 [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest) 为准。
+
+[0.6.13](docs/release-0.6.13.md) 支持无工作区会话、受限的子代理任务继承、可选委派和更新重试。沙盒命令委派默认关闭，开启后符合条件的命令跳过模型审核，不限命令内容。
 
 ## 本次更新
 

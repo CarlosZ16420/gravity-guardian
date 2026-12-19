@@ -1722,6 +1722,7 @@ void ExecutePendingUpdateAndExit() {
     } else {
         g_app.updatePhase = UpdatePhase::DownloadFailed;
         g_app.updateError = err;
+        RecordUpdateFailure(cfgCopy.dataDirectory, L"launch", err);
         SyncUpdatePopup();
         if (IsWindowVisible(g_app.hwnd)) ShowUpdatePopup();
     }
@@ -3905,6 +3906,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!res->ok) {
                 g_app.updatePhase = res->kind == WorkKind::DownloadUpdate || downloading ?
                     UpdatePhase::DownloadFailed : UpdatePhase::CheckFailed;
+                RecordUpdateFailure(g_app.cfg.dataDirectory,
+                    g_app.updatePhase == UpdatePhase::DownloadFailed ? L"download/verify" : L"check", res->message);
             } else if (g_app.state.waitingAntigravityExit) {
                 g_app.updatePhase = UpdatePhase::Waiting;
             } else if (g_app.state.updateDownloaded) {

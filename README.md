@@ -7,7 +7,7 @@
 
 A Windows tool-approval assistant for Antigravity, powered by built-in Codex Native Guardian.
 
-![Source version](https://img.shields.io/badge/source-0.6.12-0071e3?style=flat-square)
+![Source version](https://img.shields.io/badge/source-0.6.13-0071e3?style=flat-square)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-172a47?style=flat-square)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-26735d?style=flat-square)
 
@@ -19,7 +19,9 @@ A Windows tool-approval assistant for Antigravity, powered by built-in Codex Nat
 
 Gravity Guardian reviews Antigravity tool requests against your instructions and project rules, then returns decisions to Antigravity while keeping its native permission controls. **No separate Codex CLI installation is needed.**
 
-> Matches the **0.6.12 source**. Grab prebuilt releases from [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest). The panel UI and linked docs are currently in 中文.
+> Matches the **0.6.13 source**. Grab prebuilt releases from [Releases](https://github.com/CarlosZ16420/gravity-guardian/releases/latest). The panel UI and linked docs are currently in 中文.
+
+New in [v0.6.13](docs/release-0.6.13.md) — sessions without a workspace, scoped subagent review, opt-in delegation and automatic retries for interrupted updates. Sandboxed command delegation skips model review regardless of command content.
 
 <details>
 <summary>Panel screenshots (中文 UI, sample data)</summary>
