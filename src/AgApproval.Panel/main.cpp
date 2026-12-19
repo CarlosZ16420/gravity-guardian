@@ -124,6 +124,12 @@ struct RuntimeState {
     unsigned destructiveFuseRevision = 0;
     bool unattendedMode = false;
     unsigned unattendedModeRevision = 0;
+    bool bypassMcpReview = false;
+    std::vector<std::wstring> mcpAllowlist;
+    bool delegateWorkspaceWrites = false;
+    bool delegateSandboxedCommands = false;
+    bool delegateWebSearch = false;
+    unsigned routingPolicyRevision = 0;
     bool takeoverAntigravity = true;
     bool takeoverOrca = true;
     unsigned hostTakeoverRevision = 0;
@@ -159,6 +165,7 @@ enum class WorkKind {
     ToggleDestructiveFuse,
     ToggleUnattendedMode,
     ToggleHostTakeover,
+    SetRoutingPolicy,
     SetReviewer,
     CompactLogs,
     CheckAndMaybeUpdate,
@@ -199,6 +206,7 @@ struct WorkResult {
     bool targetHostIsOrca = false;
     bool targetHostTakeover = true;
     bool hostTakeoverSyncFailed = false;
+    bool routingPolicySyncFailed = false;
     std::vector<DWORD> runningAntigravityPids;
 };
 
@@ -254,7 +262,10 @@ struct App {
     bool unattendedModeRefreshPending = false;
     bool busyHostTakeover = false;
     bool hostTakeoverRefreshPending = false;
+    bool busyRoutingPolicy = false;
+    bool routingPolicyRefreshPending = false;
     HWND modelDialog = nullptr;
+    HWND mcpDialog = nullptr;
     int scrollY = 0;
     bool needsScroll = false;
     HWND scrollbar = nullptr;
@@ -322,6 +333,11 @@ struct App {
     HWND chkProtectedDelegation = nullptr;
     HWND chkDestructiveFuse = nullptr;
     HWND chkUnattendedMode = nullptr;
+    HWND chkBypassMcpReview = nullptr;
+    HWND btnMcpAllowlist = nullptr;
+    HWND chkDelegateWorkspaceWrites = nullptr;
+    HWND chkDelegateSandboxedCommands = nullptr;
+    HWND chkDelegateWebSearch = nullptr;
     HWND chkAutostart = nullptr;
     HWND chkAutoUpdate = nullptr;
     HWND lblVersionInfo = nullptr;
@@ -1121,6 +1137,22 @@ void ReadReviewerState(const JsonValue& doc, RuntimeState& snap) {
         snap.models.push_back({snap.model, L"", false});
 }
 
+void ReadRoutingPolicyState(const JsonValue& doc, RuntimeState& snap) {
+    snap.bypassMcpReview = doc.GetBool("bypassMcpReview", snap.bypassMcpReview);
+    snap.delegateWorkspaceWrites = doc.GetBool("delegateWorkspaceWrites", snap.delegateWorkspaceWrites);
+    snap.delegateSandboxedCommands = doc.GetBool("delegateSandboxedCommands", snap.delegateSandboxedCommands);
+    snap.delegateWebSearch = doc.GetBool("delegateWebSearch", snap.delegateWebSearch);
+    if (const auto* list = doc.Get("mcpAllowlist"); list && list->kind == JsonValue::Kind::Array) {
+        snap.mcpAllowlist.clear();
+        for (const auto& item : list->arrVal) {
+            if (item.kind == JsonValue::Kind::String) {
+                auto value = TrimWide(Utf8ToWide(item.strVal));
+                if (!value.empty()) snap.mcpAllowlist.push_back(std::move(value));
+            }
+        }
+    }
+}
+
 void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetect, bool skipLoginCheck) {
     std::wstring approvalCfg = ApprovalConfigPath(cfg);
     std::wstring pluginJson = JoinPath(cfg.pluginDirectory, L"plugin.json");
@@ -1145,6 +1177,7 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
                 snap.delegateProtectedPaths = app.GetBool("delegateProtectedPaths", true);
                 snap.enableDestructiveCommandFuse = app.GetBool("enableDestructiveCommandFuse", true);
                 snap.unattendedMode = app.GetBool("unattendedMode", false);
+                ReadRoutingPolicyState(app, snap);
                 snap.takeoverAntigravity = app.GetBool("takeoverAntigravity", true);
                 snap.takeoverOrca = app.GetBool("takeoverOrca", true);
             }
@@ -1176,6 +1209,7 @@ void QueryCoreSnapshot(const PanelConfig& cfg, RuntimeState& snap, bool runDetec
             snap.delegateProtectedPaths = stJson.GetBool("delegateProtectedPaths", snap.delegateProtectedPaths);
             snap.enableDestructiveCommandFuse = stJson.GetBool("enableDestructiveCommandFuse", snap.enableDestructiveCommandFuse);
             snap.unattendedMode = stJson.GetBool("unattendedMode", snap.unattendedMode);
+            ReadRoutingPolicyState(stJson, snap);
             snap.takeoverAntigravity = stJson.GetBool("takeoverAntigravity", snap.takeoverAntigravity);
             snap.takeoverOrca = stJson.GetBool("takeoverOrca", snap.takeoverOrca);
             snap.serviceBackend = stJson.GetWide("reviewerBackend", L"NativeGuardian");
@@ -1382,6 +1416,16 @@ void SyncControlsToUi() {
     InvalidateRect(g_app.chkDestructiveFuse, nullptr, FALSE);
     EnableWindow(g_app.chkUnattendedMode, s.pluginInstalled && !g_app.busyUnattendedMode && !actionBusy);
     InvalidateRect(g_app.chkUnattendedMode, nullptr, FALSE);
+    const bool routingEnabled = s.pluginInstalled && !g_app.busyRoutingPolicy && !actionBusy;
+    const std::wstring mcpBtnText = s.mcpAllowlist.empty()
+        ? L"MCP 白名单…"
+        : L"MCP 白名单 (" + std::to_wstring(s.mcpAllowlist.size()) + L")";
+    SetWindowTextW(g_app.btnMcpAllowlist, mcpBtnText.c_str());
+    for (HWND ctrl : {g_app.chkBypassMcpReview, g_app.btnMcpAllowlist, g_app.chkDelegateWorkspaceWrites,
+                      g_app.chkDelegateSandboxedCommands, g_app.chkDelegateWebSearch}) {
+        EnableWindow(ctrl, routingEnabled);
+        InvalidateRect(ctrl, nullptr, FALSE);
+    }
 
     InvalidateRect(g_app.chkAutostart, nullptr, FALSE);
     InvalidateRect(g_app.chkAutoUpdate, nullptr, FALSE);
@@ -1991,6 +2035,106 @@ void StartHostTakeoverWorker(bool isOrca, bool enable) {
     }).detach();
 }
 
+void ReadRoutingPolicyResult(const CommandResult& cr, WorkResult& res) {
+    JsonValue reply;
+    const bool saved = cr.started && !cr.timedOut && cr.exitCode == 0 &&
+        JsonValue::Parse(cr.stdoutUtf8, reply) && reply.GetBool("ok") && reply.GetBool("persisted");
+    res.routingPolicySyncFailed = saved && reply.GetBool("serviceRunning", true) && !reply.GetBool("liveUpdated");
+    res.ok = saved && !res.routingPolicySyncFailed;
+    if (saved) ReadRoutingPolicyState(reply, res.snapshot);
+    if (res.routingPolicySyncFailed)
+        res.message = L"配置已保存，但未能实时同步到运行中的服务，请稍后重试或重启服务";
+    else if (!res.ok) {
+        const auto err = TrimWide(Utf8ToWide(cr.stderrUtf8));
+        res.message = err.empty() ? L"保存路由策略失败，请检查输入是否有效或重复。" : L"保存路由策略失败: " + err;
+    }
+}
+
+bool TakeRoutingPolicyRefresh() {
+    if (!g_app.routingPolicyRefreshPending || g_app.busyRefresh) return false;
+    g_app.routingPolicyRefreshPending = false;
+    return true;
+}
+
+void StartRoutingPolicyWorker(const std::wstring& command, const std::wstring& flag, const std::wstring& value) {
+    if (g_app.busyAction.exchange(true)) return;
+    g_app.busyRoutingPolicy = true;
+    ++g_app.state.routingPolicyRevision;
+    SyncControlsToUi();
+    PanelConfig cfgCopy;
+    {
+        std::lock_guard<std::mutex> lk(g_app.cfgMutex);
+        cfgCopy = g_app.cfg;
+    }
+    RuntimeState snapBase = g_app.state;
+    std::thread([cfgCopy, snapBase, command, flag, value]() mutable {
+        std::wstring args = ReviewerArgument(GetAssemblyDll(cfgCopy)) + L" " + command +
+            L" --config " + ReviewerArgument(ApprovalConfigPath(cfgCopy)) +
+            L" " + flag + L" " + ReviewerArgument(value);
+        CommandResult cr = RunHiddenCommand(GetDotnetExe(cfgCopy), args, cfgCopy.pluginDirectory, 8000);
+        auto res = std::make_unique<WorkResult>();
+        res->kind = WorkKind::SetRoutingPolicy;
+        res->snapshot = std::move(snapBase);
+        ReadRoutingPolicyResult(cr, *res);
+        PostWorkResult(std::move(res));
+    }).detach();
+}
+
+void SyncMcpAllowlistDialog(HWND dlg) {
+    const auto list = GetDlgItem(dlg, ID_MCP_LIST);
+    const int previous = static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    for (const auto& pattern : g_app.state.mcpAllowlist) {
+        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(pattern.c_str()));
+    }
+    const int count = static_cast<int>(g_app.state.mcpAllowlist.size());
+    const int selected = count > 0 ? std::clamp(previous, 0, count - 1) : -1;
+    if (selected >= 0) SendMessageW(list, LB_SETCURSEL, selected, 0);
+    const bool busy = g_app.busyRoutingPolicy || g_app.busyAction.load();
+    for (int id : {ID_MCP_ADD, ID_MCP_PATTERN, ID_MCP_LIST, IDCANCEL})
+        EnableWindow(GetDlgItem(dlg, id), !busy);
+    EnableWindow(GetDlgItem(dlg, ID_MCP_REMOVE), !busy && selected >= 0);
+}
+
+INT_PTR CALLBACK McpAllowlistDialogProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM) {
+    if (msg == WM_INITDIALOG) {
+        g_app.mcpDialog = dlg;
+        SendDlgItemMessageW(dlg, ID_MCP_PATTERN, EM_SETLIMITTEXT, 128, 0);
+        SyncMcpAllowlistDialog(dlg);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE) {
+        if (!g_app.busyRoutingPolicy) EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    if (msg == WM_DESTROY) { g_app.mcpDialog = nullptr; return TRUE; }
+    if (msg != WM_COMMAND) return FALSE;
+    const int id = LOWORD(wParam);
+    if (id == IDCANCEL) { if (!g_app.busyRoutingPolicy) EndDialog(dlg, IDCANCEL); return TRUE; }
+    if (id == ID_MCP_LIST && HIWORD(wParam) == LBN_SELCHANGE) {
+        const auto index = SendDlgItemMessageW(dlg, ID_MCP_LIST, LB_GETCURSEL, 0, 0);
+        const bool busy = g_app.busyRoutingPolicy || g_app.busyAction.load();
+        EnableWindow(GetDlgItem(dlg, ID_MCP_REMOVE), !busy && index >= 0 &&
+            index < static_cast<LRESULT>(g_app.state.mcpAllowlist.size()));
+        return TRUE;
+    }
+    if (g_app.busyRoutingPolicy || g_app.busyAction.load()) return TRUE;
+    if (id == ID_MCP_ADD) {
+        wchar_t buf[129]{};
+        GetDlgItemTextW(dlg, ID_MCP_PATTERN, buf, 129);
+        const auto pattern = TrimWide(buf);
+        if (pattern.empty()) { SetDlgItemTextW(dlg, ID_MCP_MESSAGE, L"请先输入匹配模式。"); return TRUE; }
+        StartRoutingPolicyWorker(L"add-mcp-allow", L"--pattern", pattern);
+    } else if (id == ID_MCP_REMOVE) {
+        const auto index = SendDlgItemMessageW(dlg, ID_MCP_LIST, LB_GETCURSEL, 0, 0);
+        if (index < 0 || index >= static_cast<LRESULT>(g_app.state.mcpAllowlist.size())) return TRUE;
+        StartRoutingPolicyWorker(L"remove-mcp-allow", L"--pattern", g_app.state.mcpAllowlist[static_cast<size_t>(index)]);
+    } else return FALSE;
+    SetDlgItemTextW(dlg, ID_MCP_MESSAGE, L"正在保存…");
+    SyncMcpAllowlistDialog(dlg);
+    return TRUE;
+}
+
 void StartServiceWorker() {
     if (g_app.busyAction.exchange(true)) return;
     SyncControlsToUi();
@@ -2459,6 +2603,11 @@ void CreateChildControls(HWND hwnd) {
     g_app.chkProtectedDelegation = button(L"受保护目录交由插件审核", ID_CHK_PROTECTED_DELEGATION);
     g_app.chkDestructiveFuse = button(L"PWS误删保护", ID_CHK_DESTRUCTIVE_FUSE);
     g_app.chkUnattendedMode = button(L"无人值守", ID_CHK_UNATTENDED_MODE);
+    g_app.chkBypassMcpReview = button(L"跳过 MCP 审核", ID_CHK_BYPASS_MCP);
+    g_app.btnMcpAllowlist = button(L"MCP 白名单…", ID_BTN_MCP_ALLOWLIST);
+    g_app.chkDelegateWorkspaceWrites = button(L"放行工作区内写入", ID_CHK_WORKSPACE_WRITES);
+    g_app.chkDelegateSandboxedCommands = button(L"放行沙盒内常规命令", ID_CHK_SANDBOXED_COMMANDS);
+    g_app.chkDelegateWebSearch = button(L"放行联网搜索", ID_CHK_WEB_SEARCH);
     g_app.chkAutostart = button(L"开机自启 · 收回托盘", ID_CHK_AUTOSTART);
     g_app.chkAutoUpdate = button(L"启动时自动更新", ID_CHK_AUTO_UPDATE);
     g_app.lblVersionInfo = label(L"");
@@ -2474,7 +2623,9 @@ void CreateChildControls(HWND hwnd) {
                          g_app.btnStatsDate, g_app.btnApprovalTakeover, g_app.lblStatus, g_app.btnApps,
                          g_app.btnTakeoverAg, g_app.lblAgPath, g_app.btnTakeoverOrca, g_app.lblOrcaPath,
                          g_app.lblStatsSub, g_app.lblStatsTokenDetail, g_app.lblStatsCacheTitle,
-                         g_app.lblStatsCacheRate, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse, g_app.chkUnattendedMode, g_app.btnCheckUpdate}) {
+                         g_app.lblStatsCacheRate, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse, g_app.chkUnattendedMode,
+                         g_app.chkBypassMcpReview, g_app.btnMcpAllowlist, g_app.chkDelegateWorkspaceWrites,
+                         g_app.chkDelegateSandboxedCommands, g_app.chkDelegateWebSearch, g_app.btnCheckUpdate}) {
         wchar_t text[96]{};
         GetWindowTextW(control, text, static_cast<int>(std::size(text)));
         TOOLINFOW tool{sizeof(tool)};
@@ -2492,6 +2643,16 @@ void CreateChildControls(HWND hwnd) {
         L"默认开启，本地拦截跨 Shell、动态路径及盘符根或共享根目录的高危递归删除，不调用模型；关闭后恢复常规审批。");
     SetControlTooltip(g_app.chkUnattendedMode,
         L"开启后，所有原本会转人工确认或异常转人工的操作将直接拒绝，并提示对话模型跳过该审批项继续其他任务；若所有工作均受阻则暂停等待用户返回。");
+    SetControlTooltip(g_app.chkBypassMcpReview,
+        L"默认关闭。开启后跳过全部 MCP 工具（mcp_*、call_mcp_tool 及资源读取）的模型审核，交由 Antigravity 原生权限规则判定。");
+    SetControlTooltip(g_app.btnMcpAllowlist,
+        L"管理跳过模型审核的 MCP 白名单，支持精确工具名、通配符（mcp_agy-fast_*）、server 前缀及 server/tool。");
+    SetControlTooltip(g_app.chkDelegateWorkspaceWrites,
+        L"默认关闭。开启后在终端沙盒生效时，将工作区内非敏感路径的文件编辑/写入直接交回原生权限规则（.git/.github/.env/.vscode/密钥与重解析点仍强制送审）。");
+    SetControlTooltip(g_app.chkDelegateSandboxedCommands,
+        L"默认关闭。开启后在默认沙盒模式且未绕过沙盒时，将工作区内非后台常规命令交回原生权限规则；PWS 误删保护仍优先拦截高危删除。");
+    SetControlTooltip(g_app.chkDelegateWebSearch,
+        L"默认关闭。开启后将 search_web 联网检索直接交回原生权限规则，不消耗审核模型额度。");
 }
 
 struct PanelLayout {
@@ -2504,7 +2665,7 @@ struct PanelLayout {
     int effortLabel = modelCombo + 34;
     int effortCombo = effortLabel + 20;
     int logging = effortCombo + 36;
-    int footer = logging + 204;
+    int footer = logging + 308;
     int preferencesBottom = footer + 24;
     int height = g_app.preferencesOpen ? preferencesBottom + 8 : prefs + 36;
 };
@@ -2513,7 +2674,7 @@ void PositionControls(const PanelLayout& layout) {
     auto& a = g_app;
     auto S = [&](int dip) { return Scale(a.hwnd, dip); };
     const bool showBanner = HasUpdateBanner();
-    HDWP hdwp = BeginDeferWindowPos(64);
+    HDWP hdwp = BeginDeferWindowPos(72);
     auto place = [&](HWND control, HFONT font, int x, int y, int w, int h, bool show = true, bool header = false) {
         if (reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) != font)
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
@@ -2601,10 +2762,15 @@ void PositionControls(const PanelLayout& layout) {
     place(a.chkProtectedDelegation, a.fontRegular, 10, prefs + 109, 252, 20, expanded);
     place(a.chkDestructiveFuse, a.fontRegular, 10, prefs + 135, 252, 20, expanded);
     place(a.chkUnattendedMode, a.fontRegular, 10, prefs + 161, 252, 20, expanded);
-    place(a.chkAutostart, a.fontRegular, 10, prefs + 187, 252, 20, expanded);
-    place(a.chkAutoUpdate, a.fontRegular, 10, prefs + 213, 252, 20, expanded);
-    place(a.lblVersionInfo, a.fontSmallLatin, 10, prefs + 256, 180, 15, expanded);
-    place(a.btnCheckUpdate, a.fontSmall, 202, prefs + 251, 60, 24, expanded);
+    place(a.chkBypassMcpReview, a.fontRegular, 10, prefs + 187, 158, 20, expanded);
+    place(a.btnMcpAllowlist, a.fontSmall, 172, prefs + 185, 90, 24, expanded);
+    place(a.chkDelegateWorkspaceWrites, a.fontRegular, 10, prefs + 213, 252, 20, expanded);
+    place(a.chkDelegateSandboxedCommands, a.fontRegular, 10, prefs + 239, 252, 20, expanded);
+    place(a.chkDelegateWebSearch, a.fontRegular, 10, prefs + 265, 252, 20, expanded);
+    place(a.chkAutostart, a.fontRegular, 10, prefs + 291, 252, 20, expanded);
+    place(a.chkAutoUpdate, a.fontRegular, 10, prefs + 317, 252, 20, expanded);
+    place(a.lblVersionInfo, a.fontSmallLatin, 10, prefs + 360, 180, 15, expanded);
+    place(a.btnCheckUpdate, a.fontSmall, 202, prefs + 355, 60, 24, expanded);
 
     RECT client{};
     GetClientRect(a.hwnd, &client);
@@ -2790,7 +2956,7 @@ void PaintOwnerButton(const DRAWITEMSTRUCT& item) {
     const bool hovered = !disabled && g_app.hoveredControl == item.hwndItem;
     const bool hostSwitch = item.CtlID == ID_BTN_TAKEOVER_AG || item.CtlID == ID_BTN_TAKEOVER_ORCA;
     const bool takeover = item.CtlID == ID_BTN_APPROVAL_TAKEOVER || hostSwitch;
-    const bool checkbox = item.CtlID == ID_CHK_DETAILED_LOGS || item.CtlID == ID_CHK_PROTECTED_DELEGATION || item.CtlID == ID_CHK_DESTRUCTIVE_FUSE || item.CtlID == ID_CHK_UNATTENDED_MODE || item.CtlID == ID_CHK_AUTOSTART || item.CtlID == ID_CHK_AUTO_UPDATE;
+    const bool checkbox = item.CtlID == ID_CHK_DETAILED_LOGS || item.CtlID == ID_CHK_PROTECTED_DELEGATION || item.CtlID == ID_CHK_DESTRUCTIVE_FUSE || item.CtlID == ID_CHK_UNATTENDED_MODE || item.CtlID == ID_CHK_BYPASS_MCP || item.CtlID == ID_CHK_WORKSPACE_WRITES || item.CtlID == ID_CHK_SANDBOXED_COMMANDS || item.CtlID == ID_CHK_WEB_SEARCH || item.CtlID == ID_CHK_AUTOSTART || item.CtlID == ID_CHK_AUTO_UPDATE;
     const bool primary = item.CtlID == ID_BTN_LAUNCH_AG || item.CtlID == ID_UPDATE_PRIMARY || item.CtlID == ID_PROGRESS_RETRY;
     const bool disclosure = item.CtlID == ID_BTN_PREFERENCES || item.CtlID == ID_BTN_APPS;
     const bool danger = item.CtlID == ID_BTN_UNINSTALL;
@@ -2859,6 +3025,10 @@ void PaintOwnerButton(const DRAWITEMSTRUCT& item) {
         else if (item.CtlID == ID_CHK_PROTECTED_DELEGATION) checked = g_app.state.delegateProtectedPaths;
         else if (item.CtlID == ID_CHK_DESTRUCTIVE_FUSE) checked = g_app.state.enableDestructiveCommandFuse;
         else if (item.CtlID == ID_CHK_UNATTENDED_MODE) checked = g_app.state.unattendedMode;
+        else if (item.CtlID == ID_CHK_BYPASS_MCP) checked = g_app.state.bypassMcpReview;
+        else if (item.CtlID == ID_CHK_WORKSPACE_WRITES) checked = g_app.state.delegateWorkspaceWrites;
+        else if (item.CtlID == ID_CHK_SANDBOXED_COMMANDS) checked = g_app.state.delegateSandboxedCommands;
+        else if (item.CtlID == ID_CHK_WEB_SEARCH) checked = g_app.state.delegateWebSearch;
         else {
             std::lock_guard<std::mutex> lk(g_app.cfgMutex);
             checked = item.CtlID == ID_CHK_AUTOSTART ? g_app.cfg.autostart : g_app.cfg.autoUpdate;
@@ -3595,7 +3765,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (res->kind == WorkKind::ToggleApprovalTakeover || res->kind == WorkKind::ToggleDetailedLogs ||
             res->kind == WorkKind::ToggleProtectedDelegation || res->kind == WorkKind::ToggleDestructiveFuse ||
             res->kind == WorkKind::ToggleUnattendedMode || res->kind == WorkKind::ToggleHostTakeover ||
-            res->kind == WorkKind::ServiceEnsure ||
+            res->kind == WorkKind::SetRoutingPolicy || res->kind == WorkKind::ServiceEnsure ||
             res->kind == WorkKind::CompactLogs || res->kind == WorkKind::InstallOrRepair || res->kind == WorkKind::LaunchAntigravity) {
             g_app.busyAction = false;
         }
@@ -3680,6 +3850,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 MessageBoxW(hwnd, res->message.c_str(), L"宿主接管设置失败", MB_OK | MB_ICONERROR);
             }
+        } else if (res->kind == WorkKind::SetRoutingPolicy) {
+            g_app.busyAction = false;
+            g_app.busyRoutingPolicy = false;
+            ++g_app.state.routingPolicyRevision;
+            if (res->ok) {
+                g_app.state.bypassMcpReview = res->snapshot.bypassMcpReview;
+                g_app.state.mcpAllowlist = std::move(res->snapshot.mcpAllowlist);
+                g_app.state.delegateWorkspaceWrites = res->snapshot.delegateWorkspaceWrites;
+                g_app.state.delegateSandboxedCommands = res->snapshot.delegateSandboxedCommands;
+                g_app.state.delegateWebSearch = res->snapshot.delegateWebSearch;
+                SyncControlsToUi();
+                if (g_app.mcpDialog) {
+                    SyncMcpAllowlistDialog(g_app.mcpDialog);
+                    SetDlgItemTextW(g_app.mcpDialog, ID_MCP_MESSAGE, L"已保存。");
+                    SetDlgItemTextW(g_app.mcpDialog, ID_MCP_PATTERN, L"");
+                }
+            } else {
+                SyncControlsToUi();
+                if (res->routingPolicySyncFailed) {
+                    g_app.routingPolicyRefreshPending = true;
+                    if (TakeRoutingPolicyRefresh()) StartRefreshWorker(false, false, true);
+                }
+                if (g_app.mcpDialog) {
+                    SyncMcpAllowlistDialog(g_app.mcpDialog);
+                    SetDlgItemTextW(g_app.mcpDialog, ID_MCP_MESSAGE, res->message.c_str());
+                } else {
+                    MessageBoxW(hwnd, res->message.c_str(), L"路由策略设置失败", MB_OK | MB_ICONERROR);
+                }
+            }
         } else if (res->kind == WorkKind::ToggleProtectedDelegation) {
             if (res->ok) {
                 g_app.state.delegateProtectedPaths = res->targetProtectedDelegation;
@@ -3758,6 +3957,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 res->snapshot.takeoverOrca = g_app.state.takeoverOrca;
                 res->snapshot.hostTakeoverRevision = g_app.state.hostTakeoverRevision;
             }
+            if (g_app.busyRoutingPolicy || res->snapshot.routingPolicyRevision != g_app.state.routingPolicyRevision) {
+                res->snapshot.bypassMcpReview = g_app.state.bypassMcpReview;
+                res->snapshot.mcpAllowlist = g_app.state.mcpAllowlist;
+                res->snapshot.delegateWorkspaceWrites = g_app.state.delegateWorkspaceWrites;
+                res->snapshot.delegateSandboxedCommands = g_app.state.delegateSandboxedCommands;
+                res->snapshot.delegateWebSearch = g_app.state.delegateWebSearch;
+                res->snapshot.routingPolicyRevision = g_app.state.routingPolicyRevision;
+            }
             g_app.state = std::move(res->snapshot);
             g_app.state.updateAvailable = updAvail;
             g_app.state.updateDownloaded = updDl;
@@ -3765,9 +3972,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_app.state.availableUpdate = updMan;
             g_app.state.downloadedZipPath = dlZip;
             SyncControlsToUi();
+            if (g_app.mcpDialog) SyncMcpAllowlistDialog(g_app.mcpDialog);
             if (TakeDestructiveFuseRefresh()) StartRefreshWorker(false, false, true);
             if (TakeUnattendedModeRefresh()) StartRefreshWorker(false, false, true);
             if (TakeHostTakeoverRefresh()) StartRefreshWorker(false, false, true);
+            if (TakeRoutingPolicyRefresh()) StartRefreshWorker(false, false, true);
             if (TakeStartupUpdateCheck(res->kind)) StartCheckUpdateWorker(true);
             if (res->kind == WorkKind::CompactLogs || res->kind == WorkKind::InstallOrRepair)
                 StartStatsWorker();
@@ -3874,6 +4083,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 HWND focused = GetFocus();
                 for (HWND child : {g_app.comboModel, g_app.comboEffort, g_app.btnModels, g_app.chkDetailedLogs,
                                    g_app.btnOpenLogs, g_app.btnCompactLogs, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse, g_app.chkUnattendedMode,
+                                   g_app.chkBypassMcpReview, g_app.btnMcpAllowlist, g_app.chkDelegateWorkspaceWrites,
+                                   g_app.chkDelegateSandboxedCommands, g_app.chkDelegateWebSearch,
                                    g_app.chkAutostart, g_app.chkAutoUpdate, g_app.btnCheckUpdate}) {
                     if (focused && (focused == child || IsChild(child, focused))) {
                         SetFocus(g_app.btnPreferences);
@@ -3919,6 +4130,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_CHK_UNATTENDED_MODE:
             StartUnattendedModeWorker(!g_app.state.unattendedMode);
+            break;
+        case ID_CHK_BYPASS_MCP:
+            StartRoutingPolicyWorker(L"set-mcp-bypass", L"--enabled", !g_app.state.bypassMcpReview ? L"true" : L"false");
+            break;
+        case ID_BTN_MCP_ALLOWLIST:
+            DialogBoxParamW(g_app.hInst, MAKEINTRESOURCEW(IDD_MCP_ALLOWLIST), hwnd, McpAllowlistDialogProc, 0);
+            break;
+        case ID_CHK_WORKSPACE_WRITES:
+            StartRoutingPolicyWorker(L"set-workspace-write-delegation", L"--enabled", !g_app.state.delegateWorkspaceWrites ? L"true" : L"false");
+            break;
+        case ID_CHK_SANDBOXED_COMMANDS:
+            StartRoutingPolicyWorker(L"set-sandboxed-command-delegation", L"--enabled", !g_app.state.delegateSandboxedCommands ? L"true" : L"false");
+            break;
+        case ID_CHK_WEB_SEARCH:
+            StartRoutingPolicyWorker(L"set-web-search-delegation", L"--enabled", !g_app.state.delegateWebSearch ? L"true" : L"false");
             break;
         case ID_CHK_AUTOSTART: {
             std::lock_guard<std::mutex> lk(g_app.cfgMutex);

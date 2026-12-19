@@ -414,7 +414,12 @@ int wmain(int argc, wchar_t** argv) {
     check(!(GetWindowLongPtrW(g_app.comboModel, GWL_STYLE) & WS_VISIBLE) &&
           !(GetWindowLongPtrW(g_app.comboEffort, GWL_STYLE) & WS_VISIBLE) &&
           !(GetWindowLongPtrW(g_app.chkDestructiveFuse, GWL_STYLE) & WS_VISIBLE) &&
-          !(GetWindowLongPtrW(g_app.chkUnattendedMode, GWL_STYLE) & WS_VISIBLE), "collapsed preferences hide reviewer and preference controls");
+          !(GetWindowLongPtrW(g_app.chkUnattendedMode, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.chkBypassMcpReview, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.btnMcpAllowlist, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.chkDelegateWorkspaceWrites, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.chkDelegateSandboxedCommands, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongPtrW(g_app.chkDelegateWebSearch, GWL_STYLE) & WS_VISIBLE), "collapsed preferences hide reviewer and preference controls");
     g_app.preferencesOpen = true;
     SyncControlsToUi();
     {
@@ -535,8 +540,35 @@ int wmain(int argc, wchar_t** argv) {
     const auto destructiveFuseRect = rect(g_app.chkDestructiveFuse);
     const auto autostartRect = rect(g_app.chkAutostart);
     check(openLogsRect.bottom < protectedDelegationRect.top && protectedDelegationRect.bottom < destructiveFuseRect.top &&
-          destructiveFuseRect.bottom < rect(g_app.chkUnattendedMode).top && rect(g_app.chkUnattendedMode).bottom < autostartRect.top,
-          "protected-path and destructive-fuse checkboxes fit cleanly between log actions and autostart");
+          destructiveFuseRect.bottom < rect(g_app.chkUnattendedMode).top &&
+          rect(g_app.chkUnattendedMode).bottom < rect(g_app.chkBypassMcpReview).top &&
+          rect(g_app.chkBypassMcpReview).right < rect(g_app.btnMcpAllowlist).left &&
+          rect(g_app.chkBypassMcpReview).bottom < rect(g_app.chkDelegateWorkspaceWrites).top &&
+          rect(g_app.chkDelegateWorkspaceWrites).bottom < rect(g_app.chkDelegateSandboxedCommands).top &&
+          rect(g_app.chkDelegateSandboxedCommands).bottom < rect(g_app.chkDelegateWebSearch).top &&
+          rect(g_app.chkDelegateWebSearch).bottom < autostartRect.top,
+          "protected-path, destructive-fuse, and delegation checkboxes fit cleanly between log actions and autostart");
+    check(!RuntimeState{}.bypassMcpReview && RuntimeState{}.mcpAllowlist.empty() &&
+          !RuntimeState{}.delegateWorkspaceWrites && !RuntimeState{}.delegateSandboxedCommands && !RuntimeState{}.delegateWebSearch,
+          "optional MCP and native delegation switches default to disabled");
+    {
+        const auto saved = g_app.state;
+        JsonValue routingDoc;
+        JsonValue::Parse(R"({"bypassMcpReview":true,"mcpAllowlist":["mcp_agy-fast_*","cloudflare/docs"],"delegateWorkspaceWrites":true,"delegateSandboxedCommands":true,"delegateWebSearch":true})", routingDoc);
+        ReadRoutingPolicyState(routingDoc, g_app.state);
+        SyncControlsToUi();
+        GetWindowTextW(g_app.btnMcpAllowlist, name, static_cast<int>(std::size(name)));
+        check(g_app.state.bypassMcpReview && g_app.state.mcpAllowlist.size() == 2 &&
+              g_app.state.delegateWorkspaceWrites && g_app.state.delegateSandboxedCommands && g_app.state.delegateWebSearch &&
+              std::wstring(name) == L"MCP 白名单 (2)",
+              "routing policy snapshot updates all five controls and MCP allowlist badge");
+        const auto mcpDlg = CreateDialogParamW(g_app.hInst, MAKEINTRESOURCEW(IDD_MCP_ALLOWLIST), hwnd, McpAllowlistDialogProc, 0);
+        check(mcpDlg && SendDlgItemMessageW(mcpDlg, ID_MCP_LIST, LB_GETCOUNT, 0, 0) == 2 &&
+              IsWindowEnabled(GetDlgItem(mcpDlg, ID_MCP_REMOVE)), "MCP allowlist dialog populates entries and enables removal");
+        DestroyWindow(mcpDlg);
+        g_app.state = saved;
+        SyncControlsToUi();
+    }
     check(RuntimeState{}.enableDestructiveCommandFuse, "destructive fuse defaults to enabled");
     GetWindowTextW(g_app.chkDestructiveFuse, name, static_cast<int>(std::size(name)));
     check(std::wstring(name) == L"PWS误删保护", "destructive fuse has a concise settings label");
@@ -921,8 +953,9 @@ int wmain(int argc, wchar_t** argv) {
         // Include all six preference checkboxes and representative other button
         // types, since they share the same hover and owner-draw path.
         for (HWND control : {g_app.chkDetailedLogs, g_app.chkProtectedDelegation, g_app.chkDestructiveFuse,
-                             g_app.chkUnattendedMode, g_app.chkAutostart, g_app.chkAutoUpdate,
-                             g_app.btnApprovalTakeover, g_app.btnTakeoverAg, g_app.btnTakeoverOrca,
+                             g_app.chkUnattendedMode, g_app.chkBypassMcpReview, g_app.chkDelegateWorkspaceWrites,
+                             g_app.chkDelegateSandboxedCommands, g_app.chkDelegateWebSearch, g_app.chkAutostart, g_app.chkAutoUpdate,
+                             g_app.btnMcpAllowlist, g_app.btnApprovalTakeover, g_app.btnTakeoverAg, g_app.btnTakeoverOrca,
                              g_app.btnBrowseOrca, g_app.btnApps, g_app.btnPreferences, g_app.btnRefresh}) {
             RECT bounds{};
             GetClientRect(control, &bounds);
@@ -932,6 +965,8 @@ int wmain(int argc, wchar_t** argv) {
             for (bool checked : {false, true}) {
                 g_app.state.detailedLogs = g_app.state.delegateProtectedPaths =
                     g_app.state.enableDestructiveCommandFuse = g_app.state.unattendedMode =
+                    g_app.state.bypassMcpReview = g_app.state.delegateWorkspaceWrites =
+                    g_app.state.delegateSandboxedCommands = g_app.state.delegateWebSearch =
                     g_app.state.takeoverAntigravity = g_app.state.takeoverOrca = checked;
                 g_app.state.takeoverEnabled = checked;
                 g_app.cfg.autostart = g_app.cfg.autoUpdate = checked;
