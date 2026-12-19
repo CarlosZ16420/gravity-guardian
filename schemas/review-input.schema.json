@@ -289,7 +289,6 @@
         },
         "mounted_workspace_paths": {
           "type": "array",
-          "minItems": 1,
           "items": {
             "type": "string"
           }
@@ -394,7 +393,6 @@
         },
         "workspacePaths": {
           "type": "array",
-          "minItems": 1,
           "items": {
             "type": "string"
           }
@@ -405,7 +403,8 @@
         "working_directory_source": {
           "enum": [
             "tool_arguments",
-            "first_mounted_workspace_fallback_not_runtime_verified"
+            "first_mounted_workspace_fallback_not_runtime_verified",
+            "no_mounted_workspace"
           ]
         }
       }

@@ -124,7 +124,7 @@ public static class ReviewAdapter
 
             bool TryQueue(string target, string relativeTo)
             {
-                if (!LiteralScriptPath.IsMatch(target)) return false;
+                if (string.IsNullOrEmpty(relativeTo) || !LiteralScriptPath.IsMatch(target)) return false;
                 var full = Path.GetFullPath(target, relativeTo);
                 if (!roots.Any(root => IsSnapshotPath(root, full)) || !File.Exists(full)) return false;
                 if (seen.Contains(full)) return true;
@@ -162,6 +162,12 @@ public static class ReviewAdapter
     {
         full="";
         if(p.Contains('$')||p.Contains('`'))return false;
+        if(string.IsNullOrEmpty(cwd))
+        {
+            if(!Path.IsPathFullyQualified(p))return false;
+            try{full=Path.GetFullPath(p);return true;}
+            catch(Exception e)when(e is ArgumentException or NotSupportedException or PathTooLongException){return false;}
+        }
         try{full=Path.GetFullPath(p,cwd);return true;}
         catch(Exception e)when(e is ArgumentException or NotSupportedException or PathTooLongException){return false;}
     }

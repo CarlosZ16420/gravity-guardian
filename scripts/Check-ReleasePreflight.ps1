@@ -51,11 +51,13 @@ if ($RunServiceTests) {
         if ($LASTEXITCODE -ne 0) { throw 'Service test restore failed' }
         & $taskDotnet run --project tests/AgApproval.Tests/AgApproval.Tests.csproj -c Release --no-restore
         if ($LASTEXITCODE -ne 0) { throw 'Service regression failed' }
-        foreach ($extra in @('', '--forged-role-check')) {
-            $arguments=@((Join-Path $PSScriptRoot 'Validate-Schema.mjs'),'.local/contract/input.json','schemas/review-input.schema.json')
-            if ($extra) { $arguments += $extra }
-            & node @arguments
-            if ($LASTEXITCODE -ne 0) { throw 'Review input schema check failed' }
+        foreach ($fixture in @('input','no-workspace-input','subagent-input')) {
+            foreach ($extra in @('', '--forged-role-check')) {
+                $arguments=@((Join-Path $PSScriptRoot 'Validate-Schema.mjs'),".local/contract/$fixture.json",'schemas/review-input.schema.json')
+                if ($extra) { $arguments += $extra }
+                & node @arguments
+                if ($LASTEXITCODE -ne 0) { throw "Review input schema check failed for $fixture $extra" }
+            }
         }
         & (Join-Path $PSScriptRoot 'Test-LogStatistics.ps1')
     } finally {
