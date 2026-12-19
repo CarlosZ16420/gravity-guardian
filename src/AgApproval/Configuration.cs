@@ -57,6 +57,37 @@ public sealed class Settings
     public int MaxInputBytes { get; set; } = 1048576;
     public int MaxQueue { get; set; } = 8;
     public bool EnableNativeRouting { get; set; } = true;
+    private volatile bool bypassMcpReview;
+    public bool BypassMcpReview { get => bypassMcpReview; set => bypassMcpReview = value; }
+    private string[] mcpAllowlist = [];
+    public string[] McpAllowlist { get => Volatile.Read(ref mcpAllowlist); set => Volatile.Write(ref mcpAllowlist, value ?? []); }
+    private volatile bool delegateWorkspaceWrites;
+    public bool DelegateWorkspaceWrites { get => delegateWorkspaceWrites; set => delegateWorkspaceWrites = value; }
+    private volatile bool delegateSandboxedCommands;
+    public bool DelegateSandboxedCommands { get => delegateSandboxedCommands; set => delegateSandboxedCommands = value; }
+    private volatile bool delegateWebSearch;
+    public bool DelegateWebSearch { get => delegateWebSearch; set => delegateWebSearch = value; }
+    public static bool IsValidMcpPattern(string? pattern) =>
+        pattern is { Length: > 0 and <= 128 } &&
+        pattern.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':' or '/' or '*' or '?') &&
+        pattern.Any(c => c is not ('*' or '?' or '/'));
+    internal void ValidateMcpSettings()
+    {
+        var entries = McpAllowlist ?? [];
+        if (entries.Length > 256) throw new InvalidDataException("Invalid MCP allowlist (at most 256 patterns)");
+        var normalized = new string[entries.Length];
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            var raw = entries[i]?.Trim();
+            if (!IsValidMcpPattern(raw))
+                throw new InvalidDataException("Invalid MCP allowlist pattern (use 1–128 ASCII letters, digits, - _ . : / * ? with a non-wildcard scope; use bypassMcpReview to skip review for all MCP tools)");
+            if (!seen.Add(raw!))
+                throw new InvalidDataException("Duplicate MCP allowlist pattern: " + raw);
+            normalized[i] = raw!;
+        }
+        McpAllowlist = normalized;
+    }
     public string GuardianPath { get; set; } = "";
     public string[] GuardianPrefixArguments { get; set; } = [];
     public bool EnableNativeState { get; set; }
@@ -109,6 +140,7 @@ public sealed class Settings
         if (PortableRoot != null && !new StorageLayout(PortableRoot).IsConnected(AntigravityConfigDirectory))
             throw new InvalidDataException("Portable application is not connected to Antigravity");
         ValidateReviewerSettings();
+        ValidateMcpSettings();
         foreach (var p in new[] { DataDirectory, PolicyDirectory, CodexHome, AntigravityConfigDirectory })
             if (!Path.IsPathFullyQualified(p)) throw new InvalidDataException("Configuration paths must be absolute");
         if(string.IsNullOrWhiteSpace(GuardianPath))

@@ -64,13 +64,18 @@ internal static class NativeApproval
         static string Normalize(string value) => value.Replace('\\', '/').TrimEnd('/');
         pattern = Normalize(pattern);
         try {
-            target = Path.GetFullPath(target, cwd);
-            if (pattern.IndexOfAny(['*', '?']) < 0) {
-                var directory = Path.GetFullPath(pattern, cwd);
+            bool hasCwd = !string.IsNullOrEmpty(cwd);
+            if (!hasCwd && !Path.IsPathFullyQualified(target)) return ambiguousMatches;
+            target = hasCwd ? Path.GetFullPath(target, cwd) : Path.GetFullPath(target);
+            if (pattern.IndexOfAny(['*', '?']) < 0 && (hasCwd || Path.IsPathFullyQualified(pattern))) {
+                var directory = hasCwd ? Path.GetFullPath(pattern, cwd) : Path.GetFullPath(pattern);
                 if (Directory.Exists(directory) && target.StartsWith(Path.TrimEndingDirectorySeparator(directory) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return true;
             }
-            var relative = Normalize(Path.GetRelativePath(cwd, target));
             if (FileSystemName.MatchesSimpleExpression(pattern, Normalize(target), ignoreCase: true)) return true;
+            var root = Path.GetPathRoot(target);
+            var relative = hasCwd
+                ? Normalize(Path.GetRelativePath(cwd, target))
+                : Normalize(!string.IsNullOrEmpty(root) && target.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? target[root.Length..] : target);
             // Compare relative paths and each suffix at a path-segment boundary.
             // This covers scoped subtrees and basenames without substring matches.
             for (int start = 0; start < relative.Length;) {
@@ -110,6 +115,16 @@ public static class ReviewRouting
             sandbox=sandboxOverride.GetValue<bool>();
         if(args["BypassSandbox"] is JsonValue bypass && (!bypass.TryGetValue<bool>(out var bypassValue)||bypassValue))
             return ReviewRoute.Model("Requested or ambiguous sandbox bypass.");
+        if(TryEvaluateMcpRoute(tool,args,settings,out var mcpRoute))
+            return mcpRoute;
+        if(tool=="search_web" && settings.DelegateWebSearch)
+        {
+            if(args.Any(p=>p.Key is not ("query" or "domain"))||
+                args["query"] is not JsonValue qv||!qv.TryGetValue<string>(out var query)||string.IsNullOrWhiteSpace(query)||query.Length>4000||
+                (args.ContainsKey("domain")&&(args["domain"] is not JsonValue dv||!dv.TryGetValue<string>(out var domain)||domain.Length>512)))
+                return ReviewRoute.Model("Unsupported search_web arguments.");
+            return ReviewRoute.Native("web_search_delegation");
+        }
         bool isDefaultPreset = configured == "AGENT_PERMISSION_PRESET_DEFAULT";
         bool isSupportedNativePreset = configured is "AGENT_PERMISSION_PRESET_DEFAULT" or "AGENT_PERMISSION_PRESET_AUTO";
         if(!isSupportedNativePreset) return ReviewRoute.Model("Native Default sandbox configuration is not established.");
@@ -202,9 +217,27 @@ public static class ReviewRouting
                 return ReviewRoute.Native("verified_skill_doc_read");
             return ReviewRoute.Model("Read target is outside the bounded source-file subset.");
         }
+        if(tool is ("write_file" or "edit_file" or "write_to_file" or "replace_file_content" or "multi_replace_file_content"))
+        {
+            if(!settings.DelegateWorkspaceWrites)
+                return ReviewRoute.Model("Tool has no deterministic read-only rule.");
+            if(!sandbox)
+                return ReviewRoute.Model("Native sandbox configuration is not established.");
+            var targetKeys=new[]{"Path","AbsolutePath","TargetFile"}.Where(args.ContainsKey).ToArray();
+            if(targetKeys.Length!=1)
+                return ReviewRoute.Model("Ambiguous or missing structured write target.");
+            var target=Json.Text(args,targetKeys[0]);
+            if(target==null||!Path.IsPathFullyQualified(target))
+                return ReviewRoute.Model("Structured write must have an absolute target.");
+            return ScopedRead.IsSafeWorkspaceWrite(target,cwd,workspaces)
+                ? ReviewRoute.Native("workspace_write_delegation")
+                : ReviewRoute.Model("Write target is outside the safe workspace subset.");
+        }
         if(tool!="run_command") return ReviewRoute.Model("Tool has no deterministic read-only rule.");
         if(!isDefaultPreset || !sandbox)
             return ReviewRoute.Model("Native Default sandbox configuration is not established.");
+        if(settings.DelegateSandboxedCommands && TryEvaluateSandboxedCommand(args,cwd,workspaces))
+            return ReviewRoute.Native("sandboxed_command_delegation");
         if(args.Any(p=>p.Key is not ("CommandLine" or "Cwd" or "cwd" or "WaitMsBeforeAsync" or "toolSummary" or "BypassSandbox")))
             return ReviewRoute.Model("Unsupported command execution arguments.");
         var command=Json.Text(args,"CommandLine")??"";
@@ -217,6 +250,91 @@ public static class ReviewRouting
         if(!ValidateSource(commands[0]!,cwd,workspaces)) return ReviewRoute.Model("Source command options or paths are not covered.");
         if(commands.Count==2 && !ValidateSelect(commands[1]!)) return ReviewRoute.Model("Pipeline tail is not a bounded read-only projection.");
         return ReviewRoute.Native("literal_workspace_read_command");
+    }
+
+    private static bool TryEvaluateMcpRoute(string tool, JsonObject args, Settings settings, out ReviewRoute route)
+    {
+        route = null!;
+        bool isEagerMcp = tool.StartsWith("mcp_", StringComparison.Ordinal) && tool.Length > 4;
+        string? serverName = null;
+        string? mcpToolName = null;
+        if (!isEagerMcp)
+        {
+            if (tool == "call_mcp_tool")
+            {
+                serverName = Json.Text(args, "ServerName")?.Trim();
+                mcpToolName = Json.Text(args, "ToolName")?.Trim();
+                if (string.IsNullOrWhiteSpace(serverName) || string.IsNullOrWhiteSpace(mcpToolName))
+                    return false;
+            }
+            else if (tool is "list_resources" or "read_resource")
+            {
+                serverName = Json.Text(args, "ServerName")?.Trim();
+                if (string.IsNullOrWhiteSpace(serverName))
+                    return false;
+                mcpToolName = tool;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        if (settings.BypassMcpReview)
+        {
+            route = ReviewRoute.Native("mcp_bypass_all");
+            return true;
+        }
+        var allowlist = settings.McpAllowlist;
+        if (allowlist == null || allowlist.Length == 0)
+            return false;
+        foreach (var rawPattern in allowlist)
+        {
+            var pattern = rawPattern?.Trim();
+            if (!Settings.IsValidMcpPattern(pattern)) continue;
+            if (MatchesMcpPattern(pattern!, tool, isEagerMcp, serverName, mcpToolName))
+            {
+                route = ReviewRoute.Native("mcp_allowlist");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool MatchesMcpPattern(string pattern, string tool, bool isEagerMcp, string? serverName, string? mcpToolName)
+    {
+        static bool MatchExpr(string expr, string value) =>
+            expr.IndexOfAny(['*', '?']) >= 0
+                ? FileSystemName.MatchesSimpleExpression(expr, value, ignoreCase: true)
+                : string.Equals(expr, value, StringComparison.OrdinalIgnoreCase);
+
+        if (isEagerMcp)
+        {
+            var body = tool[4..];
+            if (pattern.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase))
+                return MatchExpr(pattern, tool);
+            if (pattern.Contains('/'))
+                return MatchExpr(pattern.Replace('/', '_'), body);
+            if (pattern.IndexOfAny(['*', '?']) >= 0)
+                return MatchExpr(pattern, body);
+            return body.StartsWith(pattern + "_", StringComparison.OrdinalIgnoreCase);
+        }
+        var canonical = $"mcp_{serverName}_{mcpToolName}";
+        if (pattern.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase))
+            return MatchExpr(pattern, canonical);
+        if (pattern.Contains('/'))
+            return MatchExpr(pattern, $"{serverName}/{mcpToolName}");
+        return MatchExpr(pattern, serverName!);
+    }
+
+    private static bool TryEvaluateSandboxedCommand(JsonObject args, string cwd, string[] workspaces)
+    {
+        if (args.Any(p => p.Key is not ("CommandLine" or "Cwd" or "cwd" or "WaitMsBeforeAsync" or "NotificationTimeoutSeconds" or "IsDaemon" or "toolSummary" or "BypassSandbox")))
+            return false;
+        if (args["IsDaemon"] is JsonValue daemon && (!daemon.TryGetValue<bool>(out var isDaemon) || isDaemon))
+            return false;
+        if (args["CommandLine"] is not JsonValue cmdVal || !cmdVal.TryGetValue<string>(out var cmd) || string.IsNullOrWhiteSpace(cmd))
+            return false;
+        return ScopedRead.IsSafeWorkspaceDirectory(cwd, workspaces);
     }
 
     private static bool Arguments(JsonNode command,HashSet<string> allowed,HashSet<string> switches,
@@ -370,6 +488,7 @@ public static class ScopedRead
     {
         try
         {
+            if(roots.Length==0||string.IsNullOrEmpty(cwd))return false;
             if(string.IsNullOrWhiteSpace(target)||target.StartsWith('~')||target.StartsWith(@"\\")||target.Contains('[')||target.Contains(']')||target.Contains('`')||target.Contains('$'))return false;
             if(Regex.IsMatch(target,@"^[A-Za-z]:[^\\/]"))return false;
             var full=Path.GetFullPath(target,cwd);
@@ -415,6 +534,7 @@ public static class ScopedRead
     {
         try
         {
+            if(roots.Length==0||string.IsNullOrEmpty(cwd))return false;
             var full=Path.GetFullPath(target,cwd);
             var root=roots.Select(Path.GetFullPath).FirstOrDefault(r=>Inside(full,r));
             if(root==null)return false;
@@ -476,6 +596,43 @@ public static class ScopedRead
             var parts=relative.Split(new[]{'\\','/'},StringSplitOptions.RemoveEmptyEntries);
             if(parts.Length==0||parts.Any(Sensitive))return false;
             return Path.GetExtension(full).ToLowerInvariant() is (".md" or ".txt" or ".json");
+        }
+        catch(Exception e)when(e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException){return false;}
+    }
+    public static bool IsSafeWorkspaceDirectory(string cwd,string[] roots)
+    {
+        try
+        {
+            if(roots.Length==0||string.IsNullOrWhiteSpace(cwd)||!Path.IsPathFullyQualified(cwd))return false;
+            var full=Path.GetFullPath(cwd);
+            var root=roots.Select(Path.GetFullPath).FirstOrDefault(r=>Inside(full,r));
+            if(root==null||!Directory.Exists(full)||!CleanExisting(root)||!CleanExisting(full))return false;
+            var relative=Path.GetRelativePath(root,full);
+            if(relative==".")return true;
+            var parts=relative.Split(new[]{'\\','/'},StringSplitOptions.RemoveEmptyEntries);
+            return !parts.Any(part=>part.StartsWith('.')||Sensitive(part));
+        }
+        catch(Exception e)when(e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException){return false;}
+    }
+    public static bool IsSafeWorkspaceWrite(string target,string cwd,string[] roots)
+    {
+        try
+        {
+            if(roots.Length==0||string.IsNullOrEmpty(cwd))return false;
+            if(string.IsNullOrWhiteSpace(target)||!Path.IsPathFullyQualified(target)||target.StartsWith('~')||target.StartsWith(@"\\")||target.Contains('[')||target.Contains(']')||target.Contains('`')||target.Contains('$')||target.Contains('*')||target.Contains('?'))return false;
+            var full=Path.GetFullPath(target);
+            if(full[Path.GetPathRoot(full)!.Length..].Contains(':'))return false;
+            var root=roots.Select(Path.GetFullPath).FirstOrDefault(r=>Inside(full,r));
+            if(root==null||string.Equals(Path.TrimEndingDirectorySeparator(full),Path.TrimEndingDirectorySeparator(root),StringComparison.OrdinalIgnoreCase))return false;
+            if(!Inside(Path.GetFullPath(cwd),root)||!CleanExisting(Path.GetFullPath(cwd))||!CleanExisting(root))return false;
+            var relative=Path.GetRelativePath(root,full);
+            var parts=relative.Split(new[]{'\\','/'},StringSplitOptions.RemoveEmptyEntries);
+            if(parts.Length==0||parts.Any(part=>part.StartsWith('.')||Sensitive(part)))return false;
+            // Verify every existing ancestor (and the target itself if present) has no reparse points.
+            string? check=full;
+            while(check!=null&&!File.Exists(check)&&!Directory.Exists(check))
+                check=Path.GetDirectoryName(check);
+            return check!=null&&Inside(check,root)&&CleanExisting(check);
         }
         catch(Exception e)when(e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException){return false;}
     }

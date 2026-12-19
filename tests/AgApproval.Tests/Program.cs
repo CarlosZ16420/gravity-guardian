@@ -141,6 +141,7 @@ async Task Test(string name, Func<Task> body)
 }
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
 await ReviewerSettingsTests.RunAsync(Test);
+await NoWorkspaceAndDelegationTests.RunAsync(settings, policy, root, scratch, conversation, transcript, Payload, Test);
 await DestructiveCommandGuardTests.RunAsync(settings, scratch, Payload, Test);
 await UnattendedModeTests.RunAsync(settings, scratch, Payload, Test);
 if(args.Contains("--test-native-only")){await NativeGuardianTests.RunAsync(settings,policy,Test);Console.WriteLine($"{passed} native tests passed.");return 0;}

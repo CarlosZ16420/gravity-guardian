@@ -289,11 +289,14 @@ public sealed class ReviewGate(Settings settings, Policy policy, IReviewer revie
         if((payload["stepIdx"]?.GetValue<int>()??-1)<0)return null;
         if(Json.Text(payload,"transcriptPath") is not string transcriptPath)return null;
         ReviewContext.ValidateTranscriptPath(transcriptPath,conversation,settings.TranscriptRoots,settings.TranscriptRootPatterns);
-        if(payload["workspacePaths"] is not JsonArray workspace||workspace.Count==0||
-            workspace.Any(w=>w is not JsonValue||!w.AsValue().TryGetValue<string>(out var p)||!Path.IsPathFullyQualified(p)))return null;
-        var cwd=Json.Text(args,"Cwd")??Json.Text(args,"cwd")??workspace[0]!.GetValue<string>();
-        if(!Path.IsPathFullyQualified(cwd))return null;
-        cwd=Path.GetFullPath(cwd);
+        JsonArray workspace;
+        string cwd;
+        try
+        {
+            workspace=ReviewContext.NormalizeWorkspaces(payload);
+            (cwd,_)=ReviewContext.ResolveWorkingDirectory(args,workspace);
+        }
+        catch(InvalidDataException){return null;}
         var action=new JsonObject{["toolCall"]=call.DeepClone(),["stepIdx"]=payload["stepIdx"]?.DeepClone(),["conversationId"]=conversation,["workspacePaths"]=workspace.DeepClone(),["cwd"]=cwd};
         var permissions=PermissionSnapshot.Read(settings,workspace);
         var workspaces=workspace.Select(w=>w!.GetValue<string>()).ToArray();

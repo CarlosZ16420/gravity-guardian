@@ -222,6 +222,61 @@ public static class Program
                     takeoverAntigravity = s.TakeoverAntigravity, takeoverOrca = s.TakeoverOrca }));
                 return 0;
             }
+            if (command is "set-mcp-bypass" or "add-mcp-allow" or "remove-mcp-allow" or "set-workspace-write-delegation" or "set-sandboxed-command-delegation" or "set-web-search-delegation")
+            {
+                config = Path.GetFullPath(config);
+                await using var configLock = await LockReviewerConfigAsync(config);
+                if (!File.Exists(config)) throw new FileNotFoundException("Configuration file not found", config);
+                bool? enabled = null;
+                string? pattern = null;
+                if (command is "add-mcp-allow" or "remove-mcp-allow")
+                {
+                    pattern = Option(args, "--pattern") ?? throw new InvalidDataException("Missing --pattern <pattern>");
+                }
+                else
+                {
+                    var enabledRaw = Option(args, "--enabled") ?? throw new InvalidDataException("Missing --enabled <true|false>");
+                    enabled = enabledRaw.ToLowerInvariant() switch
+                    {
+                        "true" or "1" or "yes" => true,
+                        "false" or "0" or "no" => false,
+                        _ => throw new InvalidDataException("Invalid --enabled value")
+                    };
+                }
+                var doc = JsonNode.Parse(File.ReadAllText(config))?.AsObject() ?? throw new InvalidDataException("Invalid configuration");
+                UpdateRoutingPolicyDocument(doc, command, pattern, enabled);
+                var candidate = System.Text.Json.JsonSerializer.Deserialize<Settings>(doc, Json.Options) ?? throw new InvalidDataException("Invalid configuration");
+                StorageLayout.FromConfig(config)?.Resolve(candidate);
+                candidate.Validate(config);
+                var temp = config + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, doc.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+                    File.Move(temp, config, overwrite: true);
+                }
+                finally { File.Delete(temp); }
+                bool serviceRunning = IsHostRunning(candidate);
+                bool liveUpdated = false;
+                string? liveError = null;
+                try
+                {
+                    var reply = await RequestAsync(candidate, new { operation = "set_routing_policy" }, TimeSpan.FromSeconds(2));
+                    serviceRunning = true;
+                    liveUpdated = JsonNode.Parse(reply)?["ok"] is JsonValue ok && ok.TryGetValue<bool>(out var accepted) && accepted;
+                    if (!liveUpdated) liveError = "Service did not acknowledge the setting";
+                }
+                catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or JsonException)
+                {
+                    serviceRunning |= IsHostRunning(candidate);
+                    if (serviceRunning) liveError = e.GetType().Name;
+                }
+                Console.WriteLine(Json.Encode(new { ok = true, persisted = true, serviceRunning, liveUpdated, liveError,
+                    bypassMcpReview = candidate.BypassMcpReview, mcpAllowlist = candidate.McpAllowlist,
+                    delegateWorkspaceWrites = candidate.DelegateWorkspaceWrites,
+                    delegateSandboxedCommands = candidate.DelegateSandboxedCommands,
+                    delegateWebSearch = candidate.DelegateWebSearch }));
+                return 0;
+            }
             if (command == "set-protected-delegation")
             {
                 await using var configLock=await LockReviewerConfigAsync(Path.GetFullPath(config));
@@ -387,7 +442,7 @@ public static class Program
                 await Audit.AppendAsync(settings, completedEvent, ct.Token);
                 Console.WriteLine("{}"); return 0;
             }
-            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-model --model <id> --effort <level>|add-model --id <id> [--name <name>]|remove-model --id <id>|set-logging|set-protected-delegation|set-destructive-fuse|set-unattended-mode|set-host-takeover|compact-logs|takeover> --config <absolute-file>");
+            Console.Error.WriteLine("Usage: gravity-guardian <host|ensure|review|status|stop|session|post|detect|stats|set-model --model <id> --effort <level>|add-model --id <id> [--name <name>]|remove-model --id <id>|set-logging|set-protected-delegation|set-destructive-fuse|set-unattended-mode|set-host-takeover|set-mcp-bypass|add-mcp-allow --pattern <pattern>|remove-mcp-allow --pattern <pattern>|set-workspace-write-delegation|set-sandboxed-command-delegation|set-web-search-delegation|compact-logs|takeover> --config <absolute-file>");
             return 2;
         }
         catch (Exception e)
@@ -625,6 +680,7 @@ public static class Program
                     "set_destructive_fuse" => SetDestructiveFuseLive(settings, message),
                     "set_unattended_mode" => await SetUnattendedModeLiveAsync(settings, message),
                     "set_host_takeover" => SetHostTakeoverLive(settings, message, configPath),
+                    "set_routing_policy" => SetRoutingPolicyLive(settings, configPath),
                     "stats" => UsageStats.Compute(settings.DataDirectory, ResolvePricingPathFromMessage(Json.Text(message, "pricingPath"))),
                     "review" => await gate.ReviewAsync(message?["payload"] ?? throw new InvalidDataException("Missing payload"), deadline.Token),
                     _ => throw new InvalidDataException("Unknown IPC operation")
@@ -672,6 +728,69 @@ public static class Program
         candidate.ValidateReviewerSettings();
         doc["model"]=candidate.Model;doc["effort"]=candidate.Effort;doc["reviewerSettingsVersion"]=1;
         doc["customModels"]=System.Text.Json.JsonSerializer.SerializeToNode(candidate.CustomModels,Json.Options);
+    }
+    internal static void UpdateRoutingPolicyDocument(JsonObject doc, string command, string? pattern = null, bool? enabled = null)
+    {
+        var candidate = System.Text.Json.JsonSerializer.Deserialize<Settings>(doc, Json.Options) ?? throw new InvalidDataException("Invalid configuration");
+        candidate.ValidateMcpSettings();
+        if (command == "set-mcp-bypass")
+        {
+            candidate.BypassMcpReview = enabled ?? throw new InvalidDataException("Missing --enabled <true|false>");
+            doc["bypassMcpReview"] = candidate.BypassMcpReview;
+        }
+        else if (command == "add-mcp-allow")
+        {
+            var trimmed = pattern?.Trim();
+            if (!Settings.IsValidMcpPattern(trimmed))
+                throw new InvalidDataException("Invalid MCP allowlist pattern (use 1–128 ASCII letters, digits, - _ . : / * ? with a non-wildcard scope; use bypassMcpReview to skip review for all MCP tools)");
+            var list = candidate.McpAllowlist.ToList();
+            if (list.Any(existing => string.Equals(existing, trimmed, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("Duplicate MCP allowlist pattern: " + trimmed);
+            list.Add(trimmed!);
+            candidate.McpAllowlist = list.ToArray();
+            candidate.ValidateMcpSettings();
+            doc["mcpAllowlist"] = System.Text.Json.JsonSerializer.SerializeToNode(candidate.McpAllowlist, Json.Options);
+        }
+        else if (command == "remove-mcp-allow")
+        {
+            var trimmed = pattern?.Trim();
+            var list = candidate.McpAllowlist.ToList();
+            if (string.IsNullOrWhiteSpace(trimmed) || list.RemoveAll(existing => string.Equals(existing, trimmed, StringComparison.OrdinalIgnoreCase)) == 0)
+                throw new InvalidDataException("MCP allowlist pattern not found");
+            candidate.McpAllowlist = list.ToArray();
+            candidate.ValidateMcpSettings();
+            doc["mcpAllowlist"] = System.Text.Json.JsonSerializer.SerializeToNode(candidate.McpAllowlist, Json.Options);
+        }
+        else if (command == "set-workspace-write-delegation")
+        {
+            candidate.DelegateWorkspaceWrites = enabled ?? throw new InvalidDataException("Missing --enabled <true|false>");
+            doc["delegateWorkspaceWrites"] = candidate.DelegateWorkspaceWrites;
+        }
+        else if (command == "set-sandboxed-command-delegation")
+        {
+            candidate.DelegateSandboxedCommands = enabled ?? throw new InvalidDataException("Missing --enabled <true|false>");
+            doc["delegateSandboxedCommands"] = candidate.DelegateSandboxedCommands;
+        }
+        else if (command == "set-web-search-delegation")
+        {
+            candidate.DelegateWebSearch = enabled ?? throw new InvalidDataException("Missing --enabled <true|false>");
+            doc["delegateWebSearch"] = candidate.DelegateWebSearch;
+        }
+        else throw new InvalidDataException("Unknown routing policy command");
+    }
+    private static object SetRoutingPolicyLive(Settings settings, string? configPath)
+    {
+        if (configPath == null) throw new InvalidDataException("Missing service config path");
+        var candidate = Settings.Load(configPath);
+        settings.BypassMcpReview = candidate.BypassMcpReview;
+        settings.McpAllowlist = candidate.McpAllowlist;
+        settings.DelegateWorkspaceWrites = candidate.DelegateWorkspaceWrites;
+        settings.DelegateSandboxedCommands = candidate.DelegateSandboxedCommands;
+        settings.DelegateWebSearch = candidate.DelegateWebSearch;
+        return new { ok = true, bypassMcpReview = settings.BypassMcpReview, mcpAllowlist = settings.McpAllowlist,
+            delegateWorkspaceWrites = settings.DelegateWorkspaceWrites,
+            delegateSandboxedCommands = settings.DelegateSandboxedCommands,
+            delegateWebSearch = settings.DelegateWebSearch };
     }
     private static object SetReviewerLive(Settings settings,string? configPath)
     {
@@ -810,6 +929,11 @@ public static class Program
         presetModels=Settings.PresetModels,customModels=settings.CustomModels,
         reviewerBackend="NativeGuardian",nativeState=settings.EnableNativeState,escalateAuthorizedDenials=settings.EscalateAuthorizedDenials,
         delegateProtectedPaths=settings.DelegateProtectedPaths,
+        bypassMcpReview=settings.BypassMcpReview,
+        mcpAllowlist=settings.McpAllowlist,
+        delegateWorkspaceWrites=settings.DelegateWorkspaceWrites,
+        delegateSandboxedCommands=settings.DelegateSandboxedCommands,
+        delegateWebSearch=settings.DelegateWebSearch,
         enableDestructiveCommandFuse=settings.EnableDestructiveCommandFuse,
         unattendedMode=settings.UnattendedMode,
         takeoverAntigravity=settings.TakeoverAntigravity,

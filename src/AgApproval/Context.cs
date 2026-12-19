@@ -35,13 +35,10 @@ public static class ReviewContext
         if(step<0)throw new InvalidDataException("Invalid stepIdx");
         var path=Json.Text(payload,"transcriptPath")??throw new InvalidDataException("Missing transcriptPath");
         ValidateTranscriptPath(path,conversation,settings.TranscriptRoots,settings.TranscriptRootPatterns);
-        var workspace=payload["workspacePaths"] as JsonArray??throw new InvalidDataException("Missing workspacePaths");
-        if(workspace.Count==0||workspace.Any(w=>w is not JsonValue||!w.AsValue().TryGetValue<string>(out var p)||!Path.IsPathFullyQualified(p)))throw new InvalidDataException("Workspace paths must be absolute strings");
-        var cwd=Json.Text(args,"Cwd")??Json.Text(args,"cwd")??workspace[0]!.GetValue<string>();
-        if(!Path.IsPathFullyQualified(cwd))throw new InvalidDataException("Missing absolute working directory");
-        cwd=Path.GetFullPath(cwd);
+        var workspace=NormalizeWorkspaces(payload);
+        var (cwd,workingDirectorySource)=ResolveWorkingDirectory(args,workspace);
         var action=new JsonObject{["toolCall"]=call.DeepClone(),["stepIdx"]=step,["conversationId"]=conversation,["workspacePaths"]=workspace.DeepClone(),["cwd"]=cwd,
-            ["working_directory_source"]=(Json.Text(args,"Cwd")??Json.Text(args,"cwd")) is null?"first_mounted_workspace_fallback_not_runtime_verified":"tool_arguments"};
+            ["working_directory_source"]=workingDirectorySource};
         var actionHash=Json.Hash(action.ToJsonString());var fingerprint=Json.Hash(ReviewAdapter.Canonical(ReviewAdapter.ActionIdentity(action)));
         var unknownScope=new JsonObject();
         foreach(var pair in payload.AsObject().Where(p=>p.Key is not ("toolCall" or "stepIdx" or "conversationId" or "workspacePaths" or "transcriptPath" or "artifactDirectoryPath" or "lastUserInput" or "modelName")))unknownScope[pair.Key]=pair.Value?.DeepClone();
@@ -105,7 +102,8 @@ public static class ReviewContext
         var result=new JsonArray();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach(var root in workspace.Select(w=>Path.GetFullPath(w!.GetValue<string>())))
         {
-            var targets=new List<string>{cwd};
+            var targets=new List<string>();
+            if(!string.IsNullOrEmpty(cwd))targets.Add(cwd);
             foreach(var state in states)
                 if(Json.Text(state,"path") is string referenced&&Path.GetDirectoryName(referenced) is string parent)targets.Add(parent);
             foreach(var key in new[]{"Path","AbsolutePath","TargetFile"})if(Json.Text(args,key) is string p&&Path.IsPathFullyQualified(p))targets.Add(Path.GetDirectoryName(p)!);
@@ -142,6 +140,31 @@ public static class ReviewContext
         }
         catch(Exception e)when(e is IOException or UnauthorizedAccessException or InvalidDataException){return null;}
     }
+    internal static JsonArray NormalizeWorkspaces(JsonNode payload)
+    {
+        if(!payload.AsObject().TryGetPropertyValue("workspacePaths",out var node)||node is null)
+            return new JsonArray();
+        if(node is not JsonArray workspace)
+            throw new InvalidDataException("Missing workspacePaths");
+        if(workspace.Any(w=>w is not JsonValue||!w.AsValue().TryGetValue<string>(out var p)||!Path.IsPathFullyQualified(p)))
+            throw new InvalidDataException("Workspace paths must be absolute strings");
+        return workspace;
+    }
+
+    internal static (string Cwd,string Source) ResolveWorkingDirectory(JsonObject args,JsonArray workspace)
+    {
+        var explicitCwd=Json.Text(args,"Cwd")??Json.Text(args,"cwd");
+        if(explicitCwd!=null)
+        {
+            if(!Path.IsPathFullyQualified(explicitCwd))
+                throw new InvalidDataException("Missing absolute working directory");
+            return (Path.GetFullPath(explicitCwd),"tool_arguments");
+        }
+        if(workspace.Count>0)
+            return (Path.GetFullPath(workspace[0]!.GetValue<string>()),"first_mounted_workspace_fallback_not_runtime_verified");
+        return ("","no_mounted_workspace");
+    }
+
     public static void ValidateTranscriptPath(string path,string conversation,string[] roots,string[]? rootPatterns=null) =>
         ConversationRoots.ValidateTranscriptPath(path,conversation,roots,rootPatterns);
     public static void ValidateComponents(string path)
