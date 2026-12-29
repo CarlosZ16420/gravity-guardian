@@ -474,6 +474,7 @@ try {
 
     if (Test-Path -LiteralPath $taskPanelCacheExe -PathType Leaf) {
         [void](Sync-FileIfChanged $taskPanelCacheExe $taskBundlePanelExe)
+        [void](Sync-FileIfChanged (Join-Path $taskLocal 'panel-build/GuardianUpdater.exe') (Join-Path $taskBundle 'scripts/GuardianUpdater.exe'))
     }
 
     $taskBundleNative = Join-Path $taskBundle 'native'

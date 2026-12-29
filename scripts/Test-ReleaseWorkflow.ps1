@@ -10,7 +10,7 @@ $assets=@(foreach ($name in $names) {
     [IO.File]::WriteAllText($path,'synthetic upload fixture '+$name)
     @{path='artifacts/'+$name;sha256=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant();sizeBytes=(Get-Item -LiteralPath $path).Length}
 })
-$steps=@('Preflight and service tests','Build','Native prompt','Installation','Package','Update and rollback','Standalone and Lite','Portable','Zero CLI trace') | ForEach-Object { @{name=$_;result='success'} }
+$steps=@('Preflight and service tests','Windows PowerShell update safety','Build','Panel update launch and exit','Native prompt','Installation','Package','Update and rollback','Standalone and Lite','Portable','Zero CLI trace') | ForEach-Object { @{name=$_;result='success'} }
 $proof=@{commit=$commit;version=$version;sourceDirty=$false;result='success';steps=@($steps);assets=$assets}
 $proof | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $fixture 'release-acceptance.json') -Encoding utf8
 $global:GravityReleaseWorkflowTestMock=@{release=$null;uploads=0;publishes=0;creates=0;tagMode='correct'}

@@ -3,7 +3,9 @@ param(
     [int]$WaitPid = 0,
     [string]$PackageZip,
     [string]$ExpectedSha256,
-    [Parameter(Mandatory)][string]$PluginDirectory,
+    [string]$PluginDirectory,
+    [string]$StartupEvent,
+    [switch]$RecoverInstalled,
     [Parameter(Mandatory)][string]$DataDirectory,
     [switch]$RelaunchPanel,
     [switch]$SkipProcessCheck,
@@ -41,8 +43,16 @@ function ConvertTo-HashtableCompat($InputObject) {
     return $InputObject
 }
 
-$taskPlugin = [IO.Path]::GetFullPath($PluginDirectory)
 $taskData = [IO.Path]::GetFullPath($DataDirectory)
+$taskJournal = Join-Path $taskData 'installed-update.json'
+if ($RecoverInstalled) {
+    if (!(Test-Path -LiteralPath $taskJournal)) { return }
+    $savedUpdate = [IO.File]::ReadAllText($taskJournal) | ConvertFrom-Json
+    if ($PluginDirectory -and $PluginDirectory -ine $savedUpdate.plugin) { throw 'Recovery plugin mismatch' }
+    $PluginDirectory = $savedUpdate.plugin
+}
+if (!$PluginDirectory) { throw 'PluginDirectory is required' }
+$taskPlugin = [IO.Path]::GetFullPath($PluginDirectory)
 $taskUpdatesDir = Join-Path $taskData 'updates'
 New-Item -ItemType Directory -Path $taskUpdatesDir -Force | Out-Null
 $taskErrorLog = Join-Path $taskUpdatesDir 'last-update-error.log'
@@ -94,20 +104,53 @@ function Write-UpdateStatus([string]$State, [int]$StepIndex, [int]$Percent, [str
     }
 }
 
-function Move-DirectoryWithRetry([string]$Source, [string]$Destination, [int]$MaxAttempts = 5) {
-    $attempt = 0
-    while ($true) {
-        $attempt++
-        try {
-            Move-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
-            return
-        } catch {
-            if ($attempt -ge $MaxAttempts) { throw }
-            Start-Sleep -Milliseconds 1000
+function Restore-InstalledUpdate {
+    $record = [IO.File]::ReadAllText($taskJournal) | ConvertFrom-Json
+    if ($record.plugin -ine $taskPlugin -or $record.data -ine $taskData -or
+        $record.backup -cnotmatch '^upgrade-\d{8}-\d{6}-[a-f0-9]{6}$' -or
+        (Split-Path $taskPlugin -Leaf) -ine 'gravity-guardian') { throw 'Invalid update recovery record' }
+    $backup = Join-Path (Join-Path $taskData 'backups') $record.backup
+    $previous = Join-Path $backup 'replaced-plugin'
+    $marker = Join-Path $taskData 'uninstalled'
+    $config = Join-Path $taskPlugin 'approval.json'
+    $assembly = Join-Path $taskPlugin 'scripts/gravity-guardian.dll'
+    Assert-PortablePath $backup
+    Assert-PortablePath $taskPlugin
+    if (Test-Path -LiteralPath $previous) {
+        Assert-PortablePath $previous
+        if (!(Test-Path -LiteralPath (Join-Path $previous 'approval.json'))) { throw 'Incomplete rollback backup' }
+        if (Test-Path -LiteralPath $taskPlugin) {
+            Write-Utf8NoBom $marker 'rollback in progress'
+            $current = Resolve-ApprovalRuntime $taskPlugin -Installed
+            & $current $assembly stop --config $config | Out-Null
+            Wait-UpdateDirectoryIdle $taskPlugin -SkipHosts:$SkipProcessCheck
+            Move-DirectoryWithRetry $taskPlugin (Join-Path $backup 'failed-new-plugin')
         }
+        Move-DirectoryWithRetry $previous $taskPlugin
     }
+    $identity = [IO.File]::ReadAllText((Join-Path $taskPlugin 'plugin.json')) | ConvertFrom-Json
+    if ($identity.name -cne 'gravity-guardian' -or $identity.version -cne $record.oldVersion) { throw 'Recovered plugin identity mismatch' }
+    $original = Join-Path $backup 'installation.json.original'
+    if (Test-Path -LiteralPath $original) { Copy-Item -LiteralPath $original -Destination (Join-Path $taskData 'installation.json') -Force }
+    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
+    $runtime = Resolve-ApprovalRuntime $taskPlugin -Installed
+    $logs = Join-Path $taskData 'service'
+    New-Item -ItemType Directory -Path $logs -Force | Out-Null
+    $arguments = @(('"' + $assembly + '"'), 'ensure', '--config', ('"' + $config + '"'))
+    $proc = Start-Process -FilePath $runtime -ArgumentList $arguments -WorkingDirectory $taskPlugin -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs 'rollback.stdout.log') -RedirectStandardError (Join-Path $logs 'rollback.stderr.log') -PassThru
+    try {
+        if (!$proc.WaitForExit(30000)) { $proc.Kill(); throw 'Previous service startup timed out' }
+        if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) { throw 'Previous service could not restart' }
+    } finally { $proc.Dispose() }
+    $health = & $runtime $assembly status --config $config | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $health.status -ne 'running' -or $health.version -cne $record.oldVersion) {
+        throw 'Recovered service identity mismatch'
+    }
+    Remove-Item -LiteralPath $taskJournal -Force
+    $script:TaskRolledBack = $true
 }
 
+$taskUpdateLock = [IO.File]::Open((Join-Path $taskUpdatesDir 'worker.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 Write-UpdateLog ("Apply-Update started (PID=$PID, WaitPid=$WaitPid, Plugin=$taskPlugin, Data=$taskData)")
 
 try {
@@ -119,12 +162,30 @@ if (!(Test-Path -LiteralPath $taskHelpers -PathType Leaf)) {
 $taskPortableHelpers = Join-Path (Split-Path $taskHelpers -Parent) 'Portable.ps1'
 if (!(Test-Path -LiteralPath $taskPortableHelpers)) { $taskPortableHelpers=Join-Path $PluginDirectory 'scripts/Portable.ps1' }
 . $taskPortableHelpers
+if ($StartupEvent) {
+    $ready = [Threading.EventWaitHandle]::OpenExisting($StartupEvent)
+    $go = [Threading.EventWaitHandle]::OpenExisting($StartupEvent + '-go')
+    try {
+        Write-UpdateStatus 'waiting_panel' 1 10 'Update worker ready'
+        [void]$ready.Set()
+        if (!$go.WaitOne(20000)) { throw 'Panel did not authorize the handoff' }
+    } finally { $ready.Dispose(); $go.Dispose() }
+}
+if ($RecoverInstalled) {
+    if (!$SkipProcessCheck -and (Get-Process -Name Antigravity,Orca,agy -ErrorAction SilentlyContinue)) { throw 'Exit hosts before recovery' }
+    Write-UpdateStatus 'rolling_back' 6 85 'Recovering interrupted update'
+    Restore-InstalledUpdate
+    Write-UpdateStatus 'failed' 0 0 'Interrupted update rolled back'
+    return
+}
+if (Test-Path -LiteralPath $taskJournal) { throw 'Recover the interrupted update before retrying' }
 $taskPortable = Get-PortableLayout (Split-Path ([IO.Path]::GetFullPath($PluginDirectory)) -Parent)
 if ($taskPortable) {
     New-Item -ItemType Directory -Path $taskPortable.data -Force | Out-Null
     $taskMaintenanceLock=[IO.File]::Open((Join-Path $taskPortable.data 'maintenance.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     try {
         if ($RecoverPortable) {
+            if (!$SkipProcessCheck -and (Get-Process -Name Orca,agy -ErrorAction SilentlyContinue)) { throw 'Exit Orca and agy before recovery' }
             if ($WaitPid -gt 0) {
                 $waiting=Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
                 if ($waiting -and !$waiting.WaitForExit(15000)) { throw 'Panel did not exit before recovery' }
@@ -132,15 +193,17 @@ if ($taskPortable) {
             $taskSaved = Read-PortableJson $taskPortable.manifest
             Assert-PortableHostStopped $taskSaved.antigravityPath $taskSaved.configRoot
             Restore-PortableUpdate $taskPortable
+            $script:TaskRolledBack = $true
+            Write-UpdateStatus 'failed' 0 0 'Interrupted portable update rolled back'
             if ($RelaunchPanel) { Start-Process -FilePath (Join-Path $taskPortable.root 'GravityGuardian.exe') -WorkingDirectory $taskPortable.root }
         }
         else {
             $portableProgress = {
                 param([string]$State, [int]$StepIndex, [int]$Percent, [string]$Message, [string]$Detail)
-                if ($State -eq 'rolling_back') { $script:TaskRolledBack = $true }
+                if ($State -eq 'rolled_back') { $script:TaskRolledBack = $true }
                 Write-UpdateStatus $State $StepIndex $Percent $Message $Detail
             }
-            Update-Portable $taskPortable $PackageZip $ExpectedSha256 $WaitPid -RelaunchPanel:$RelaunchPanel -SkipProcessCheck:$SkipProcessCheck -OnProgress $portableProgress
+            Update-Portable $taskPortable $PackageZip $ExpectedSha256 $WaitPid -RelaunchPanel:$RelaunchPanel -SkipProcessCheck:$SkipProcessCheck -OnProgress $portableProgress -ExpectedVersion $TargetVersion
         }
     } finally { $taskMaintenanceLock.Dispose() }
     return
@@ -202,17 +265,17 @@ if ($taskActualZipHash -ne $ExpectedSha256.Trim().ToLowerInvariant()) {
     throw ('Update package SHA-256 mismatch. Expected ' + $ExpectedSha256 + ', got ' + $taskActualZipHash)
 }
 
-# 3. Never interrupt a running Antigravity session (give lingering Electron sub-processes a short grace window).
+# 3. Allow lingering host processes a short grace window.
 if (!$SkipProcessCheck) {
-    Write-UpdateStatus 'waiting_antigravity' 2 20 'Waiting for Antigravity to exit'
+    Write-UpdateStatus 'waiting_antigravity' 2 20 'Waiting for Antigravity, Orca and agy to exit'
     $taskAgDeadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $ProcessWaitSeconds))
     while ($true) {
-        $taskAgProcs = @(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)
+        $taskAgProcs = @(Get-Process -Name Antigravity,Orca,agy -ErrorAction SilentlyContinue)
         if ($taskAgProcs.Count -eq 0) { break }
         if ([DateTime]::UtcNow -ge $taskAgDeadline) {
             $taskAgPids = ($taskAgProcs | Select-Object -First 6 | ForEach-Object { $_.Id }) -join ', '
             if ($taskAgProcs.Count -gt 6) { $taskAgPids += ', ...' }
-            throw "Antigravity is currently running ($($taskAgProcs.Count) processes, PID: $taskAgPids); update deferred until Antigravity exits."
+            throw "Exit Antigravity, Orca and agy before updating ($($taskAgProcs.Count) processes, PID: $taskAgPids)."
         }
         Start-Sleep -Milliseconds 500
     }
@@ -235,6 +298,7 @@ try {
     $taskReleaseRoot = $taskManifestItem.Directory.FullName
     $taskManifest = Get-Content -Encoding UTF8 -LiteralPath $taskManifestItem.FullName -Raw | ConvertFrom-Json
     if (!$TargetVersion -and $taskManifest.version) { $TargetVersion = [string]$taskManifest.version }
+    if ($TargetVersion -cne $taskManifest.version) { throw 'Unexpected target version' }
     foreach ($entry in $taskManifest.files) {
         $entryFull = [IO.Path]::GetFullPath((Join-Path $taskReleaseRoot $entry.path))
         $null = Get-RelPath $taskReleaseRoot $entryFull
@@ -266,6 +330,7 @@ try {
     $taskNewBundleRuntime = Resolve-ApprovalRuntime $taskNewBundle
     $taskNewRuntime = if ($taskDistribution -eq 'lite') { $taskNewBundleRuntime } else { Join-Path $taskPlugin 'runtime/dotnet.exe' }
     $taskOldRuntime = Resolve-ApprovalRuntime $taskPlugin -Installed
+    if (Test-Path -LiteralPath (Join-Path $taskPlugin 'replaced-plugin')) { throw 'Nested backup detected. Preserve the installation and recover it before updating.' }
     $taskNewGuardian = Join-Path $taskNewBundle 'native/ag-guardian-host.exe'
     $taskNativeSource = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $taskNewBundle 'native/SOURCE.json') -Raw | ConvertFrom-Json
     if ((Get-FileHash -LiteralPath $taskNewGuardian -Algorithm SHA256).Hash -ine $taskNativeSource.binarySha256) {
@@ -340,20 +405,32 @@ try {
     $taskBackupRoot = Join-Path $taskData ('backups/upgrade-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,6))
     New-Item -ItemType Directory -Path $taskBackupRoot -Force | Out-Null
     $taskBackupPlugin = Join-Path $taskBackupRoot 'replaced-plugin'
+    if ([IO.Path]::GetPathRoot($taskPlugin) -ine [IO.Path]::GetPathRoot($taskBackupPlugin)) {
+        throw 'Safe update requires plugin and backup on the same volume. No files were replaced.'
+    }
     $taskBackupInst = Join-Path $taskBackupRoot 'installation.json.original'
     if ($taskInst) { Copy-Item -LiteralPath $taskInstPath -Destination $taskBackupInst }
 
-    # Stop old host & sidecar cleanly.
+    $taskStageHashes = @{}
+    foreach ($f in Get-ChildItem -LiteralPath $taskStageDir -Recurse -File -Force) {
+        $taskStageHashes[(Get-RelPath $taskStageDir $f.FullName)] = (Get-FileHash -LiteralPath $f.FullName).Hash
+    }
+    $oldIdentity = [IO.File]::ReadAllText((Join-Path $taskPlugin 'plugin.json')) | ConvertFrom-Json
+    $journalText = @{plugin=$taskPlugin;data=$taskData;backup=(Split-Path $taskBackupRoot -Leaf);oldVersion=$oldIdentity.version;targetVersion=$TargetVersion} | ConvertTo-Json
+    $journalTemp = Join-Path $taskBackupRoot 'transaction.tmp'
+    Write-Utf8NoBom $journalTemp $journalText
+    if (Test-Path -LiteralPath (Join-Path $taskData 'uninstalled')) { throw 'Service maintenance already in progress' }
+    [IO.File]::Move($journalTemp, $taskJournal)
+    # The journal remains until the new health check or recovery succeeds.
     Write-UpdateStatus 'stopping_service' 5 65 'Stopping previous approval service and backing up'
     $taskOldAssembly = Join-Path $taskPlugin 'scripts/gravity-guardian.dll'
     $taskStopMarker = Join-Path $taskData 'uninstalled'
-    $taskOldMoved = $false
-    $taskNewStartAttempted = $false
     $taskInstTemp = Join-Path $taskBackupRoot 'installation.json.new'
     try {
         $taskMarker = [IO.File]::Open($taskStopMarker, [IO.FileMode]::CreateNew)
         $taskMarker.Dispose()
     } catch [IO.IOException] {
+        Remove-Item -LiteralPath $taskJournal -Force
         throw 'Could not claim the service stop marker; another installation change may be in progress'
     }
     try {
@@ -379,27 +456,18 @@ try {
             }
         }
 
-        Get-Process -Name 'GravityGuardian' -ErrorAction SilentlyContinue | Where-Object {
-            $_.Path -and [IO.Path]::GetFullPath($_.Path).StartsWith($taskPlugin + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
-        } | ForEach-Object {
-            try { $_.Kill(); $_.WaitForExit(5000) } catch {}
-        }
-
+        Wait-UpdateDirectoryIdle $taskPlugin -SkipHosts:$SkipProcessCheck
         Write-UpdateStatus 'replacing' 6 80 'Installing updated files and verifying'
         Move-DirectoryWithRetry $taskPlugin $taskBackupPlugin
-        $taskOldMoved = $true
-
-        Copy-Item -LiteralPath $taskStageDir -Destination $taskPlugin -Recurse
-        $taskStageFiles = @(Get-ChildItem -LiteralPath $taskStageDir -Recurse -File -Force)
-        foreach ($f in $taskStageFiles) {
-            $rel = Get-RelPath $taskStageDir $f.FullName
+        Move-DirectoryWithRetry $taskStageDir $taskPlugin
+        foreach ($rel in $taskStageHashes.Keys) {
             $dst = [IO.Path]::GetFullPath((Join-Path $taskPlugin $rel))
             if (!(Test-Path -LiteralPath $dst -PathType Leaf) -or
-                (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash) {
+                (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ne $taskStageHashes[$rel]) {
                 throw ('Updated file verification failed: ' + $rel)
             }
         }
-        if (@(Get-ChildItem -LiteralPath $taskPlugin -Recurse -File -Force).Count -ne $taskStageFiles.Count) {
+        if (@(Get-ChildItem -LiteralPath $taskPlugin -Recurse -File -Force).Count -ne $taskStageHashes.Count) {
             throw 'Updated plugin directory contains unexpected files'
         }
 
@@ -413,7 +481,6 @@ try {
         New-Item -ItemType Directory -Path $taskServiceLogs -Force | Out-Null
         $taskStartupId = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,6)
         $taskStartupArgs = @(('"' + $taskNewAssembly + '"'), 'ensure', '--config', ('"' + $taskNewConfig + '"'))
-        $taskNewStartAttempted = $true
         $taskStartup = Start-Process -FilePath $taskNewRuntime -ArgumentList $taskStartupArgs -WorkingDirectory $taskPlugin -WindowStyle Hidden -RedirectStandardOutput (Join-Path $taskServiceLogs ($taskStartupId + '.stdout.log')) -RedirectStandardError (Join-Path $taskServiceLogs ($taskStartupId + '.stderr.log')) -PassThru
         try {
             if (!$taskStartup.WaitForExit(30000)) {
@@ -449,47 +516,13 @@ try {
             Write-Utf8NoBom $taskInstTemp ($taskInst | ConvertTo-Json -Depth 20)
             [IO.File]::Replace($taskInstTemp, $taskInstPath, $taskBackupInst)
         }
+        Remove-Item -LiteralPath $taskJournal -Force
     } catch {
         $errMsg = $_.Exception.Message
         Write-UpdateStatus 'rolling_back' 6 85 'Update failed validation; rolling back to previous version' $errMsg
         Write-Utf8NoBom $taskErrorLog ("[" + [DateTime]::UtcNow.ToString('O') + "] Update failed, rolling back: " + $errMsg + [Environment]::NewLine)
         try {
-            if ($taskNewStartAttempted) {
-                Write-Utf8NoBom $taskStopMarker 'rollback in progress'
-                $prevPreference = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-                try {
-                    $rollbackStatus = & $taskNewRuntime $taskNewAssembly status --config $taskNewConfig 2>$null
-                    $rollbackPid = if ($LASTEXITCODE -eq 0 -and $rollbackStatus) { ($rollbackStatus | ConvertFrom-Json).pid }
-                    & $taskNewRuntime $taskNewAssembly stop --config $taskNewConfig 2>$null | Out-Null
-                    if ($rollbackPid) {
-                        $rollbackProcess = Get-Process -Id $rollbackPid -ErrorAction SilentlyContinue
-                        if ($rollbackProcess -and !$rollbackProcess.WaitForExit(10000)) { throw 'New service did not stop for rollback' }
-                    }
-                } finally { $ErrorActionPreference = $prevPreference }
-            }
-            if ($taskOldMoved -and (Test-Path -LiteralPath $taskPlugin)) {
-                $failedDir = Join-Path $taskBackupRoot 'failed-new-plugin'
-                Move-DirectoryWithRetry $taskPlugin $failedDir
-            }
-            if (Test-Path -LiteralPath $taskBackupPlugin) {
-                Move-DirectoryWithRetry $taskBackupPlugin $taskPlugin
-            }
-            if (Test-Path -LiteralPath $taskBackupInst -PathType Leaf) { Copy-Item -LiteralPath $taskBackupInst -Destination $taskInstPath -Force }
-            if (Test-Path -LiteralPath $taskStopMarker) { Remove-Item -LiteralPath $taskStopMarker -Force }
-            $taskServiceLogs = Join-Path $taskData 'service'
-            New-Item -ItemType Directory -Path $taskServiceLogs -Force | Out-Null
-            $rbArgs = @(('"' + $taskOldAssembly + '"'), 'ensure', '--config', ('"' + $taskOldApprovalPath + '"'))
-            $rbProc = Start-Process -FilePath $taskOldRuntime -ArgumentList $rbArgs -WorkingDirectory $taskPlugin -WindowStyle Hidden -RedirectStandardOutput (Join-Path $taskServiceLogs 'rollback.stdout.log') -RedirectStandardError (Join-Path $taskServiceLogs 'rollback.stderr.log') -PassThru
-            try {
-                if (!$rbProc.WaitForExit(30000)) {
-                    try { $rbProc.Kill() } catch {}
-                    throw 'Previous approval service startup timed out'
-                }
-                if ($null -ne $rbProc.ExitCode -and $rbProc.ExitCode -ne 0) { throw 'Previous approval service could not restart' }
-            } finally { $rbProc.Dispose() }
-            $rollbackHealth = & $taskOldRuntime $taskOldAssembly status --config $taskOldApprovalPath | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or $rollbackHealth.status -ne 'running') { throw 'Previous approval service failed its rollback health check' }
-            $script:TaskRolledBack = $true
+            Restore-InstalledUpdate
         } catch {
             Add-Content -LiteralPath $taskErrorLog -Value $_.Exception.Message
             throw "Update failed: $errMsg. Automatic rollback failed: $($_.Exception.Message). Backup: $taskBackupRoot"
@@ -535,4 +568,4 @@ try {
         } catch {}
     }
     throw
-}
+} finally { $taskUpdateLock.Dispose() }

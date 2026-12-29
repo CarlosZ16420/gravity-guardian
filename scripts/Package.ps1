@@ -144,6 +144,7 @@ try {
             'GravityGuardian.exe', $taskNativeExe, $taskNativeManifest
             ($taskBundleRelative+'/hooks.json')
             ($taskBundleRelative+'/scripts/gravity-guardian.dll')
+            ($taskBundleRelative+'/scripts/GuardianUpdater.exe')
             ($taskBundleRelative+'/scripts/gravity-guardian.deps.json')
             ($taskBundleRelative+'/scripts/gravity-guardian.runtimeconfig.json')
         )

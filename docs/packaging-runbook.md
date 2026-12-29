@@ -63,6 +63,18 @@ $previous = 'C:\release-inputs\gravity-guardian-0.6.5-windows-x64.zip'
 
 在隔离测试目录确认 Standalone 可以启动，Lite 有系统 .NET 时可以安装，缺少时在变更安装前给出提示。使用新版更新器验证两种资产、同类型更新、双向切换和三类 Hook。坏 SHA-256 和失效的 Guardian 必须在停止旧服务前被拒绝。新服务健康检查失败时，应恢复旧服务、配置和 Hook，并保留审批日志。
 
+### 从旧面板升级
+
+统一预检用 Windows PowerShell 5.1 运行 `Test-UpdateSafety.ps1`，覆盖宿主占用、目录锁和回滚目标冲突。完整构建后运行 `Test-PanelUi.ps1 -NoBuild`，通过面板启动函数执行测试脚本，并检查退出清理。两项都必须写入发布验收记录。
+
+另在隔离的 Windows 11 环境安装上一版，从旧面板发起更新，使用测试发布源指向候选包。下载旧版三个 ZIP 和 checksums.sha256 到同一目录，执行以下命令。测试会为每种发行类型创建单独的测试配置，注入健康检查失败和目录切换中断，再通过旧面板尝试升级。若旧面板失败，继续验证手动迁移。记录旧面板版本、Windows 构建号、PowerShell 版本和发行类型。检查 Orca 或 agy 会话存续时是否等待，退出后是否产生本次脚本首条日志、旧面板是否正常退出、新服务版本和面板重启结果。保留脱敏后的状态和日志。再用候选面板测试下一次升级。
+
+```powershell
+.\scripts\Test-ReleaseUpgrade.ps1 -PreviousDirectory .local\legacy\0.6.13 -CandidateDirectory artifacts -ExercisePanel
+```
+
+旧面板使用已安装的启动器和脚本。若旧版无法启动更新脚本，单独记录受影响的版本，在发布说明提供经过验证的手动迁移步骤。若已有嵌套的 `replaced-plugin`，先保留现场和数据备份，单独验证恢复，避免再次运行旧更新器。
+
 Guardian 上游、Rust 编译参数或审核链路变化时，追加离线零工具及大动作测试，并用测试账号运行真实审核。用同一个请求 ID 核对 `native_guardian`、推理次数和最终 Hook 决策。涉及认证的变更还需验证退出登录与换号。账号或环境缺失时，在该版本的验收记录里列明未覆盖项。以下命令的输出路径在每次运行时应使用新目录。
 
 ```powershell

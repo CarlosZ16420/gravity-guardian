@@ -9,6 +9,7 @@
 #include <gdiplus.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -276,6 +277,7 @@ struct App {
     std::atomic<uint64_t> downloadBytesTotal{0};
     std::atomic<bool> downloadVerifying{false};
     std::vector<DWORD> runningAntigravityPids;
+    bool waitingForOrca = false;
     std::optional<UpdateStatusInfo> postUpdateNotice;
     std::wstring postUpdateStatusPath;
     HWND updatePopup = nullptr;
@@ -508,7 +510,9 @@ UpdateNotice GetUpdateNotice() {
         break;
     case UpdatePhase::Waiting:
         notice.title = L"等待应用关闭后更新";
-        notice.body = L"更新包已就绪。关闭 Antigravity 后，\n将自动打开进度窗完成安装。";
+        notice.body = g_app.waitingForOrca
+            ? L"请退出 Orca 并结束后台 agy 会话。\n关闭后将自动安装更新。"
+            : L"更新包已就绪。关闭 Antigravity 后，\n将自动打开进度窗完成安装。";
         notice.detail = FormatRunningPidsDetail(g_app.runningAntigravityPids);
         notice.primaryLabel = L"立即重试";
         notice.action = UpdateAction::Download;
@@ -870,6 +874,14 @@ void InitPathsAndConfig(const std::wstring& optPlugin, const std::wstring& optDa
     }
 
     RestoreInstalledPanelPaths(cfg, exeDir, !optPlugin.empty(), !optData.empty(), !optGemini.empty());
+    if (cfg.portableRoot.empty() && FileExists(JoinPath(cfg.dataDirectory, L"installed-update.json"))) {
+        const auto updates = JoinPath(cfg.dataDirectory, L"updates");
+        const auto worker = JoinPath(updates, L"GuardianUpdater.exe");
+        if (!LaunchDetached(worker, L"--recover", updates, true)) {
+            MessageBoxW(nullptr, L"请从新版解压目录运行恢复脚本，保留数据和备份目录。", L"更新恢复", MB_OK | MB_ICONERROR);
+        }
+        ExitProcess(0);
+    }
 
     // Either distribution may be installed or opened as a portable panel.
     std::wstring nestedBundle = JoinPath(exeDir, L"artifacts\\gravity-guardian");
@@ -1333,7 +1345,8 @@ void SyncControlsToUi() {
     // Update banner
     if (s.updateAvailable) {
         if (s.waitingAntigravityExit) {
-            std::wstring txt = L"v" + s.availableUpdate.version + L" 已下载校验，关闭 Antigravity 后自动升级";
+            std::wstring txt = L"v" + s.availableUpdate.version +
+                (g_app.waitingForOrca ? L" 已下载校验，退出 Orca 和 agy 后自动升级" : L" 已下载校验，关闭 Antigravity 后自动升级");
             SetWindowTextW(g_app.lblUpdateBanner, txt.c_str());
             SetWindowTextW(g_app.btnUpdateNow, L"重试升级");
         } else if (s.updateDownloaded) {
@@ -1694,7 +1707,38 @@ void StartDownloadAndApplyWorker() {
     }).detach();
 }
 
+bool OrcaSessionRunning() {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false; // The update script checks again.
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool running = false;
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (!_wcsicmp(entry.szExeFile, L"Orca.exe") || !_wcsicmp(entry.szExeFile, L"agy.exe")) {
+                running = true;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return running;
+}
+
+void ExitPanelForUpdate() {
+    // WM_DESTROY releases the brand bitmap before GdiplusShutdown.
+    DestroyWindow(g_app.hwnd);
+}
+
 void ExecutePendingUpdateAndExit() {
+    g_app.waitingForOrca = OrcaSessionRunning();
+    if (g_app.waitingForOrca) {
+        g_app.state.waitingAntigravityExit = true;
+        g_app.updatePhase = UpdatePhase::Waiting;
+        SetTimer(g_app.hwnd, ID_TIMER_DEFERRED_UPDATE, 2000, nullptr);
+        SyncControlsToUi();
+        return;
+    }
     PanelConfig cfgCopy;
     {
         std::lock_guard<std::mutex> lk(g_app.cfgMutex);
@@ -1714,11 +1758,7 @@ void ExecutePendingUpdateAndExit() {
             g_app.state.availableUpdate.version,
             cfgCopy.geminiRoot,
             true)) {
-        if (g_app.trayAdded) {
-            Shell_NotifyIconW(NIM_DELETE, &g_app.nid);
-            g_app.trayAdded = false;
-        }
-        PostQuitMessage(0);
+        ExitPanelForUpdate();
     } else {
         g_app.updatePhase = UpdatePhase::DownloadFailed;
         g_app.updateError = err;
@@ -3902,6 +3942,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_app.state.availableUpdate = res->snapshot.availableUpdate;
             g_app.state.downloadedZipPath = res->snapshot.downloadedZipPath;
             g_app.runningAntigravityPids = std::move(res->runningAntigravityPids);
+            g_app.waitingForOrca = false;
             g_app.updateError = res->ok ? L"" : res->message;
             if (!res->ok) {
                 g_app.updatePhase = res->kind == WorkKind::DownloadUpdate || downloading ?
@@ -4006,6 +4047,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_app.runningAntigravityPids.clear();
                     ExecutePendingUpdateAndExit();
                 } else if (pids != g_app.runningAntigravityPids) {
+                    g_app.waitingForOrca = false;
                     g_app.runningAntigravityPids = std::move(pids);
                     if (g_app.updatePopup && g_app.updatePhase == UpdatePhase::Waiting) {
                         SyncUpdatePopup();
@@ -4400,7 +4442,7 @@ void SyncProgressWindowUi() {
     std::wstring step = L"正在准备升级…";
     if (s.state == L"starting") step = L"正在启动更新程序…";
     else if (s.state == L"waiting_panel") step = L"正在等待旧版面板退出…";
-    else if (s.state == L"waiting_antigravity") step = L"正在确认 Antigravity 已退出…";
+    else if (s.state == L"waiting_antigravity") step = L"正在确认 Antigravity、Orca 和 agy 已退出…";
     else if (s.state == L"verifying") step = L"正在校验更新包 SHA-256…";
     else if (s.state == L"extracting") step = L"正在解压并校验更新文件…";
     else if (s.state == L"stopping_service") step = L"正在停止旧审批服务并备份当前版本…";

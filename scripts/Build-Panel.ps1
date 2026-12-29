@@ -51,6 +51,9 @@ if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /O2 /MT /W4 /WX /EHsc /utf-8 $taskPathFlags /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo"$taskOutDir\\" /Fe"$taskExe" "$($taskSources[0])" "$($taskSources[1])" "$($taskSources[2])" "$taskRes" /link /Brepro /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib gdiplus.lib comctl32.lib shell32.lib advapi32.lib ole32.lib comdlg32.lib winhttp.lib bcrypt.lib dwmapi.lib
 if errorlevel 1 exit /b 1
 dumpbin /nologo /dependents "$taskExe"
+cl /nologo /std:c++20 /O2 /MT /W4 /WX /EHsc /utf-8 $taskPathFlags /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo"$taskOutDir\worker.obj" /Fe"$taskOutDir\GuardianUpdater.exe" "$taskPanelSrc\worker.cpp" /link /Brepro /SUBSYSTEM:WINDOWS
+if errorlevel 1 exit /b 1
+dumpbin /nologo /dependents "$taskOutDir\GuardianUpdater.exe"
 "@
 [IO.File]::WriteAllText($taskBatch, $taskCmdContent, [Text.UTF8Encoding]::new($false))
 

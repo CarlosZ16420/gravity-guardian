@@ -652,7 +652,8 @@ bool LaunchDetachedWithPid(
     if (!args.empty()) cmdLine += L" " + args;
 
     PROCESS_INFORMATION pi{};
-    DWORD flags = hidden ? (CREATE_NO_WINDOW | DETACHED_PROCESS) : 0;
+    // DETACHED_PROCESS can make Windows PowerShell exit before executing -File.
+    DWORD flags = hidden ? CREATE_NO_WINDOW : 0;
     BOOL ok = CreateProcessW(
         exe.c_str(),
         cmdLine.data(),

@@ -459,6 +459,27 @@ int wmain(int argc, wchar_t** argv) {
     // Verify post-update success & failure banner state and dismissal, plus pending ZIP & status persistence.
     const auto updateTestDir = JoinPath(GetDirectoryName(GetExecutablePath()), L"update-state-tests");
     EnsureDirectoryTree(updateTestDir);
+    // The PID alone cannot prove that Windows PowerShell executed the script.
+    const auto probe = JoinPath(updateTestDir, L"worker probe");
+    EnsureDirectoryTree(probe);
+    const auto marker = JoinPath(probe, L"started.txt");
+    DeleteFileW(marker.c_str());
+    const auto script = JoinPath(probe, L"Apply-Update.ps1");
+    CopyFileW(JoinPath(GetDirectoryName(GetExecutablePath()), L"GuardianUpdater.exe").c_str(),
+              JoinPath(probe, L"GuardianUpdater.exe").c_str(), FALSE);
+    WriteFileUtf8Atomic(script, "param($StartupEvent,$WaitPid,$PackageZip,$ExpectedSha256,$PluginDirectory,$DataDirectory,$StatusFile,$FromVersion,$TargetVersion)\r\n"
+                                "$go=[Threading.EventWaitHandle]::OpenExisting($StartupEvent+'-go')\r\n"
+                                "[Threading.EventWaitHandle]::OpenExisting($StartupEvent).Set() | Out-Null\r\n"
+                                "if (!$go.WaitOne(20000)) {exit 1}\r\n"
+                                "[IO.File]::WriteAllText((Join-Path $DataDirectory 'started.txt'), 'OK')");
+    for (auto helper : {L"Review-Mode.ps1", L"Portable.ps1"})
+        WriteFileUtf8Atomic(JoinPath(probe, helper), "# fixture");
+    std::wstring launchError;
+    const bool launched = LaunchApplyUpdate(JoinPath(probe, L"test.zip"), std::wstring(64, L'0'),
+        script, probe, probe, false, launchError, PANEL_VERSION_WIDE, L"999.0.0", L"", false);
+    const auto probeDeadline = GetTickCount64() + 10000;
+    while (launched && !FileExists(marker) && GetTickCount64() < probeDeadline) Sleep(50);
+    check(launched && FileExists(marker), "hidden Windows PowerShell runs the staged update script");
     UpdateStatusInfo stWrite;
     stWrite.state = L"succeeded";
     stWrite.fromVersion = L"0.6.7";
@@ -518,6 +539,11 @@ int wmain(int argc, wchar_t** argv) {
           waitNotice.detail.find(L"1234") != std::wstring::npos,
           "waiting phase surfaces lingering Antigravity PIDs and force-close action");
     g_app.runningAntigravityPids.clear();
+    g_app.waitingForOrca = true;
+    const auto orcaWait = GetUpdateNotice();
+    check(!orcaWait.showSecondary && orcaWait.body.find(L"agy") != std::wstring::npos,
+          "Orca sessions defer updates without a force-close action");
+    g_app.waitingForOrca = false;
     g_app.updatePhase = UpdatePhase::Idle;
     g_app.cfg.antigravityPath.clear();
     g_app.cfg.autostart = false;
@@ -1036,7 +1062,8 @@ int wmain(int argc, wchar_t** argv) {
               "close keeps the hidden panel alive and retains its state");
         WriteStdoutUtf8("SKIP visible restore and Escape checks; use manual testing or --interactive\n");
     }
-    DestroyWindow(hwnd);
+    ExitPanelForUpdate();
+    check(!IsWindow(hwnd) && !g_app.brandBitmap, "update exit releases bitmap before GDI+ shutdown");
     Gdiplus::GdiplusShutdown(graphicsToken);
     return failed ? 1 : 0;
 }

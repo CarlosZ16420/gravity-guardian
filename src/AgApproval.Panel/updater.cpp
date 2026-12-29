@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <vector>
+#include <memory>
 
 namespace panel {
 
@@ -751,6 +752,19 @@ bool LaunchApplyUpdate(
     std::wstring updatesDir = JoinPath(dataDir, L"updates");
     EnsureDirectoryTree(updatesDir);
     std::wstring stagedScript = JoinPath(updatesDir, L"apply-update.ps1");
+    using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+    HANDLE lock = CreateFileW(JoinPath(updatesDir, L"launch.lock").c_str(), GENERIC_WRITE,
+                              0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (lock == INVALID_HANDLE_VALUE) {
+        outError = L"更新正在启动，或无法写入更新目录";
+        return false;
+    }
+    Handle launchLock(lock, CloseHandle);
+    const auto worker = JoinPath(updatesDir, L"GuardianUpdater.exe");
+    if (!CopyFileIfDifferent(JoinPath(GetDirectoryName(applyScriptSource), L"GuardianUpdater.exe"), worker)) {
+        outError = L"无法准备独立更新器，请确认没有其他更新正在运行";
+        return false;
+    }
     const auto helperName = L"Review-Mode.ps1";
     const auto helperSource = JoinPath(GetDirectoryName(applyScriptSource), helperName);
     if (!CopyFileIfDifferent(helperSource, JoinPath(updatesDir, helperName))) {
@@ -807,18 +821,16 @@ bool LaunchApplyUpdate(
     status.applyScriptPath = stagedScript;
     status.logPath = logPath;
     status.acknowledged = false;
-    WriteUpdateStatus(statusPath, status);
-
-    wchar_t sysDir[MAX_PATH]{};
-    GetSystemDirectoryW(sysDir, static_cast<DWORD>(std::size(sysDir)));
-    std::wstring psExe = JoinPath(sysDir, L"WindowsPowerShell\\v1.0\\powershell.exe");
-    if (!FileExists(psExe)) {
-        outError = L"未找到 Windows PowerShell";
+    if (!WriteUpdateStatus(statusPath, status)) {
+        outError = L"无法保存更新状态";
         return false;
     }
 
     DWORD pid = GetCurrentProcessId();
-    std::wstring args = L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + stagedScript + L"\"" +
+    const auto token = L"Local\\GuardianUpdate-" + std::to_wstring(pid) + L"-" + std::to_wstring(GetTickCount64());
+    Handle ready(CreateEventW(nullptr, TRUE, FALSE, token.c_str()), CloseHandle);
+    Handle proceed(CreateEventW(nullptr, TRUE, FALSE, (token + L"-go").c_str()), CloseHandle);
+    std::wstring args = L"-StartupEvent " + token +
                         L" -WaitPid " + (runningInUpdaterUi ? std::wstring(L"0") : std::to_wstring(pid)) +
                         L" -PackageZip \"" + zipPath + L"\"" +
                         L" -ExpectedSha256 \"" + expectedSha256 + L"\"" +
@@ -830,13 +842,20 @@ bool LaunchApplyUpdate(
     if (relaunchPanel) args += L" -RelaunchPanel";
 
     DWORD workerPid = 0;
-    if (!LaunchDetachedWithPid(psExe, args, updatesDir, true, &workerPid)) {
-        outError = L"无法启动独立更新进程";
+    bool confirmed = false;
+    if (ready && proceed && LaunchDetachedWithPid(worker, args, updatesDir, true, &workerPid)) {
+        Handle process(OpenProcess(SYNCHRONIZE, FALSE, workerPid), CloseHandle);
+        HANDLE signals[] = {ready.get(), process.get()};
+        confirmed = WaitForMultipleObjects(process ? 2 : 1, signals, FALSE, 15000) == WAIT_OBJECT_0 &&
+                    SetEvent(proceed.get());
+    }
+    if (!confirmed) {
+        outError = L"更新器未确认就绪，面板将保持打开。请查看更新日志。";
+        status.state = L"failed";
+        status.message = outError;
+        WriteUpdateStatus(statusPath, status);
         return false;
     }
-
-    status.workerPid = workerPid;
-    WriteUpdateStatus(statusPath, status);
 
     if (launchProgressUi && !runningInUpdaterUi && FileExists(updaterUiExe)) {
         std::wstring uiArgs = L"--update-progress \"" + statusPath + L"\"";

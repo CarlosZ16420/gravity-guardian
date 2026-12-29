@@ -5,7 +5,7 @@ $taskRoot=Split-Path $PSScriptRoot -Parent
 if (!$Directory) { $Directory=Join-Path $taskRoot 'artifacts' }
 $Directory=(Resolve-Path -LiteralPath $Directory).Path
 $accepted=Get-Content -LiteralPath (Join-Path $Directory 'release-acceptance.json') -Raw | ConvertFrom-Json
-$required=@('Preflight and service tests','Build','Native prompt','Installation','Package','Update and rollback','Standalone and Lite','Portable','Zero CLI trace')
+$required=@('Preflight and service tests','Windows PowerShell update safety','Build','Panel update launch and exit','Native prompt','Installation','Package','Update and rollback','Standalone and Lite','Portable','Zero CLI trace')
 if ($accepted.result -cne 'success' -or $accepted.sourceDirty -ne $false -or $accepted.commit -notmatch '^[a-f0-9]{40}$' -or
     @($accepted.steps).Count -ne $required.Count -or @($required | Where-Object { $_ -cnotin $accepted.steps.name }).Count -or
     @($accepted.steps | Where-Object { $_.result -cne 'success' }).Count) { throw 'Expected complete acceptance from a committed source tree' }

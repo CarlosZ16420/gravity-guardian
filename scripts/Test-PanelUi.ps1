@@ -10,6 +10,7 @@ $taskBuildBatch = [IO.File]::ReadAllLines((Join-Path $taskBuildDir 'build-panel.
 $taskVcvarsLine = $taskBuildBatch | Where-Object { $_.StartsWith('call "') } | Select-Object -First 1
 if (!$taskVcvarsLine) { throw 'Build-Panel.ps1 must generate its compiler setup first.' }
 $taskExe = Join-Path $taskTestDir 'PanelUiTests.exe'
+Copy-Item -LiteralPath (Join-Path $taskBuildDir 'GuardianUpdater.exe') -Destination $taskTestDir -Force
 $taskSource = Join-Path $taskRoot 'tests/AgApproval.Panel.UiTests.cpp'
 $taskBatch = Join-Path $taskTestDir 'build-tests.cmd'
 $taskCommands = @"

@@ -64,9 +64,14 @@ function Invoke-Check([string]$Name,[scriptblock]$Action) {
 Push-Location $taskRoot
 try {
     Invoke-Check 'Preflight and service tests' { & (Join-Path $PSScriptRoot 'Check-ReleasePreflight.ps1') -RunServiceTests }
+    Invoke-Check 'Windows PowerShell update safety' {
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Test-UpdateSafety.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'Update safety tests failed' }
+    }
     if ($PreflightOnly) { Write-Host "PREFLIGHT VERIFIED: $evidence"; return }
     # Preflight already executed the service, schema, statistics and privacy tests.
     Invoke-Check 'Build' { & (Join-Path $PSScriptRoot 'Build.ps1') -SkipTests }
+    Invoke-Check 'Panel update launch and exit' { & (Join-Path $PSScriptRoot 'Test-PanelUi.ps1') -NoBuild }
     Invoke-Check 'Native prompt' {
         & (Join-Path $PSScriptRoot 'Build-Guardian.ps1') -SyncWorkspaceOnly
         & node (Join-Path $PSScriptRoot 'Test-NativePrompt.mjs') (Join-Path $evidence ('prompt-'+[Guid]::NewGuid().ToString('N').Substring(0,8))) --release
