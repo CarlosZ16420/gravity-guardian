@@ -468,6 +468,8 @@ int wmain(int argc, wchar_t** argv) {
     CopyFileW(JoinPath(GetDirectoryName(GetExecutablePath()), L"GuardianUpdater.exe").c_str(),
               JoinPath(probe, L"GuardianUpdater.exe").c_str(), FALSE);
     WriteFileUtf8Atomic(script, "param($StartupEvent,$WaitPid,$PackageZip,$ExpectedSha256,$PluginDirectory,$DataDirectory,$StatusFile,$FromVersion,$TargetVersion)\r\n"
+                                "$ErrorActionPreference='Stop'\r\n"
+                                "Get-FileHash -LiteralPath $PSCommandPath | Out-Null\r\n"
                                 "$go=[Threading.EventWaitHandle]::OpenExisting($StartupEvent+'-go')\r\n"
                                 "[Threading.EventWaitHandle]::OpenExisting($StartupEvent).Set() | Out-Null\r\n"
                                 "if (!$go.WaitOne(20000)) {exit 1}\r\n"

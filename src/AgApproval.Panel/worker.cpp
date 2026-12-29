@@ -4,6 +4,9 @@
 // This process and its transaction scripts live outside the tree being replaced.
 // Keep supervising the child after the panel exits, including a crash mid-swap.
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR args, int) {
+    // When launched from pwsh, the inherited module search path can hide the
+    // Windows PowerShell 5.1 utility modules (including Get-FileHash).
+    SetEnvironmentVariableW(L"PSModulePath", nullptr);
     wchar_t module[MAX_PATH]{}, system[MAX_PATH]{};
     if (!GetModuleFileNameW(nullptr, module, MAX_PATH) || !GetSystemDirectoryW(system, MAX_PATH)) return 1;
     const std::wstring path(module);

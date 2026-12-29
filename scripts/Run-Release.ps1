@@ -65,7 +65,11 @@ Push-Location $taskRoot
 try {
     Invoke-Check 'Preflight and service tests' { & (Join-Path $PSScriptRoot 'Check-ReleasePreflight.ps1') -RunServiceTests }
     Invoke-Check 'Windows PowerShell update safety' {
-        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Test-UpdateSafety.ps1')
+        $modulePath = $env:PSModulePath
+        try {
+            $env:PSModulePath = $null
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Test-UpdateSafety.ps1')
+        } finally { $env:PSModulePath = $modulePath }
         if ($LASTEXITCODE -ne 0) { throw 'Update safety tests failed' }
     }
     if ($PreflightOnly) { Write-Host "PREFLIGHT VERIFIED: $evidence"; return }

@@ -137,7 +137,20 @@ foreach ($type in $Types) {
                     $state=Read-PortableJson $statusPath
                 } until (($state.targetVersion -eq $new.version -and (Get-Item $statusPath).LastWriteTime -gt $start -and $state.state -in 'failed','succeeded') -or (Get-Date) -gt $deadline)
                 if ($state.targetVersion -ne $new.version -or $state.state -notin 'failed','succeeded' -or (Get-Item $statusPath).LastWriteTime -le $start) { throw 'Old panel never completed its update attempt' }
+                if (!$p.WaitForExit(20000)) { throw 'Source panel did not exit' }
                 Write-Host "OLD PANEL $type $($old.version) $($state.state) $($state.message) exit=$($p.ExitCode)"
+                if ($state.state -eq 'succeeded') {
+                    if ($p.ExitCode -ne 0) { throw 'Panel crashed during upgrade' }
+                    $until=(Get-Date).AddSeconds(20)
+                    do {
+                        Start-Sleep -Milliseconds 500
+                        $reopened=@(Get-Process -Name GravityGuardian -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $panel -and $_.Id -ne $p.Id })
+                    } until ($reopened.Count -or (Get-Date) -gt $until)
+                    if (!$reopened.Count) { throw 'Updated panel was not relaunched' }
+                    Write-Host 'PASS panel exit code zero and automatic relaunch'
+                } elseif ($old.version -notin '0.6.12','0.6.13' -or $state.stepIndex -ne 0 -or $state.percent -ne 5) {
+                    throw "Unexpected automatic update failure: $($state.detail)"
+                }
             } finally { Close-TestPanels }
             if ($state.state -eq 'failed') { Assert-Service $old.version }
         }
